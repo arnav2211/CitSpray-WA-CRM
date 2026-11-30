@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from "react";
-import { Sparkle, WhatsappLogo, PaperPlaneRight } from "@phosphor-icons/react";
+import { Sparkle, WhatsappLogo, PaperPlaneRight, Play, SpinnerGap } from "@phosphor-icons/react";
 import { useAuth } from "@/context/AuthContext";
 import { api, errMsg } from "@/lib/api";
 import { toast } from "sonner";
 import { fmtSmartLong } from "@/lib/format";
 
-/* AI summary of a recorded call (the phone's recording is summarised by Gemini
-   on the server and then deleted). Shown under the call in every call list. */
+/* AI summary of a recorded call (the phone's recording is summarised by Gemini on the
+   server; customer calls are kept 7 days for admins to play, then deleted). Shown under
+   the call in every call list. */
 
 const INTEREST = {
   hot: ["Hot", "bg-[#FDECEC] text-[#B00000] border-[#E60000]"],
@@ -59,6 +60,37 @@ function WhatsAppDraft({ text, leadId }) {
   );
 }
 
+/* Admins: listen to the call. Customer-call recordings are kept on the server for 7 days
+   (team calls never), then deleted. Loaded only when Play is pressed. */
+function CallRecordingPlayer({ rid, until }) {
+  const [url, setUrl] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [gone, setGone] = useState(false);
+  useEffect(() => () => { if (url) URL.revokeObjectURL(url); }, [url]);
+  if (!rid || gone || (until && new Date(until) < new Date())) return null;
+  const load = async () => {
+    setLoading(true);
+    try {
+      const { data } = await api.get(`/calls/recordings/${rid}/audio`, { responseType: "blob" });
+      setUrl(URL.createObjectURL(data));
+    } catch (e) {
+      toast.error("Recording not available (kept for 7 days only)");
+      setGone(true);
+    } finally { setLoading(false); }
+  };
+  if (url) {
+    return <audio src={url} controls autoPlay className="mt-1.5 w-full h-9" data-testid="call-recording-audio" />;
+  }
+  return (
+    <button type="button" onClick={load} disabled={loading} data-testid="call-recording-play"
+      title={until ? `Kept until ${fmtSmartLong(until)}` : ""}
+      className="mt-1.5 flex items-center gap-1.5 border border-[#6D28D9] bg-white text-[#6D28D9] px-2.5 py-1 text-[10px] uppercase tracking-widest font-bold hover:bg-[#EDE9FE] disabled:opacity-50">
+      {loading ? <SpinnerGap size={12} className="animate-spin" /> : <Play size={12} weight="fill" />}
+      {loading ? "Loading…" : "Play recording"}
+    </button>
+  );
+}
+
 const CHECKS = [["asked_quantity", "Asked quantity"], ["asked_purpose", "Asked purpose"],
   ["explained_product", "Explained product"], ["asked_for_order", "Asked for order"]];
 
@@ -91,6 +123,7 @@ export default function CallAiSummary({ ai, compact = false, leadId = null }) {
         )}
       </div>
       <div className="text-gray-800 mt-1 leading-relaxed whitespace-pre-wrap">{ai.summary}</div>
+      {user?.role === "admin" && ai.recording_id && <CallRecordingPlayer rid={ai.recording_id} until={ai.audio_until} />}
       {ai.followup_due_at && (
         <div className="mt-1 text-[11px] font-semibold text-[#002FA7]" data-testid="call-ai-followup">
           Follow-up set automatically for {fmtSmartLong(ai.followup_due_at)}

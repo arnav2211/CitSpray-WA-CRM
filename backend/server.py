@@ -16,6 +16,7 @@ import ssl
 import asyncio
 import io
 import time
+import shutil
 import mimetypes
 # Python 3.10's mimetypes doesn't know WebP, so StaticFiles served stickers
 # as text/plain and Meta refused to fetch them as media (2026-09-01).
@@ -30,7 +31,7 @@ import httpx
 from bs4 import BeautifulSoup
 import pandas as pd
 from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Depends, Query, UploadFile, File, Form, BackgroundTasks, WebSocket, WebSocketDisconnect, Header
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -15839,6 +15840,11 @@ async def ai_status(user: dict = Depends(get_current_user)):
 # (users' receiver_numbers + an extra list in Settings) to save Gemini credits.
 CALL_REC_DIR = UPLOAD_DIR / "call_recordings"
 CALL_REC_DIR.mkdir(exist_ok=True)
+# Customer-call recordings are kept (compressed, ~120 KB/min) for admins to listen to, then deleted.
+# Team calls are never kept.
+CALL_REC_KEEP_DIR = CALL_REC_DIR / "kept"
+CALL_REC_KEEP_DIR.mkdir(exist_ok=True)
+CALL_REC_KEEP_DAYS = 7
 CALL_AI_DEFAULTS = {"enabled": True, "min_seconds": 10, "internal_numbers": [], "include_admins": True,
                     "auto_delete": True,         # phones delete their copy after upload
                     "summarize_internal": True,  # team <-> team calls -> Team Calls page
@@ -16375,6 +16381,17 @@ async def _process_one_call_recording() -> bool:
         return True
     ai["at"] = iso(now_utc())
     ai["recording_seconds"] = int(doc.get("duration_seconds") or 0)
+    kept = None
+    if not is_internal:
+        # keep the small compressed copy for CALL_REC_KEEP_DAYS so admins can listen (Play on the call)
+        try:
+            kept = CALL_REC_KEEP_DIR / f"{rid}.ogg"
+            shutil.move(str(ogg), str(kept))
+            ai["recording_id"] = rid
+            ai["audio_until"] = iso(now_utc() + timedelta(days=CALL_REC_KEEP_DAYS))
+        except Exception as e:
+            kept = None
+            logger.warning(f"call-ai: could not keep recording {rid[:8]}: {e}")
     if is_internal:
         await db.internal_calls.insert_one({
             "id": str(uuid.uuid4()), "recording_id": rid, "uploader_id": doc["user_id"], "uploader_name": doc.get("user_name"),
@@ -16416,7 +16433,8 @@ async def _process_one_call_recording() -> bool:
     await _call_rec_cleanup(doc)
     await db.call_recordings.update_one({"id": rid}, {"$set": {
         "status": "done", "file": None, "done_at": ai["at"], "call_log_id": (call or {}).get("id"),
-        "lead_id": (lead or {}).get("id"), "ai_summary": ai}})
+        "lead_id": (lead or {}).get("id"), "ai_summary": ai,
+        "audio_file": kept.name if kept else None, "audio_until": ai.get("audio_until")}})
     logger.info(f"call-ai: summarised {rid[:8]} ({doc.get('duration_seconds')}s) -> call {(call or {}).get('id', '-')[:8]}")
     return True
 
@@ -18049,6 +18067,37 @@ async def list_team_calls(user: dict = Depends(get_current_user), q: Optional[st
     return {"items": items, "total": await db.internal_calls.count_documents(query)}
 
 
+_call_rec_purged_at = 0.0
+
+
+async def _purge_kept_call_recordings() -> None:
+    """Delete kept customer-call recordings older than CALL_REC_KEEP_DAYS (runs about hourly)."""
+    global _call_rec_purged_at
+    if time.time() - _call_rec_purged_at < 3600:
+        return
+    _call_rec_purged_at = time.time()
+    n = 0
+    async for r in db.call_recordings.find({"audio_file": {"$nin": [None, ""]}, "audio_until": {"$lt": iso(now_utc())}},
+                                           {"_id": 0, "id": 1, "audio_file": 1}):
+        try:
+            (CALL_REC_KEEP_DIR / r["audio_file"]).unlink(missing_ok=True)
+        except Exception:
+            pass
+        await db.call_recordings.update_one({"id": r["id"]}, {"$set": {"audio_file": None}})
+        n += 1
+    # files left behind by anything else (older than the window + 1 day)
+    cutoff = time.time() - (CALL_REC_KEEP_DAYS + 1) * 86400
+    for f in CALL_REC_KEEP_DIR.glob("*.ogg"):
+        try:
+            if f.stat().st_mtime < cutoff:
+                f.unlink(missing_ok=True)
+                n += 1
+        except Exception:
+            pass
+    if n:
+        logger.info(f"call recordings: deleted {n} older than {CALL_REC_KEEP_DAYS} days")
+
+
 async def call_ai_task():
     """Every 20 s: summarise up to 2 waiting recordings (each gunicorn worker claims
     its own, so a burst after lunch drains quickly without hammering Gemini)."""
@@ -18058,6 +18107,10 @@ async def call_ai_task():
                 break
     except Exception as e:
         logger.warning(f"call_ai_task failed: {e}")
+    try:
+        await _purge_kept_call_recordings()
+    except Exception as e:
+        logger.warning(f"call recording purge failed: {e}")
 
 
 class CallAiSettingsInput(BaseModel):
@@ -18068,6 +18121,18 @@ class CallAiSettingsInput(BaseModel):
     auto_delete: Optional[bool] = None
     summarize_internal: Optional[bool] = None
     auto_followup: Optional[bool] = None
+
+
+@api.get("/calls/recordings/{rid}/audio")
+async def call_recording_audio(rid: str, admin: dict = Depends(require_admin)):
+    """A kept customer-call recording (admins only, for CALL_REC_KEEP_DAYS days)."""
+    r = await db.call_recordings.find_one({"id": rid}, {"_id": 0, "audio_file": 1, "audio_until": 1, "kind": 1})
+    if not r or r.get("kind") == "internal" or not r.get("audio_file") or (r.get("audio_until") or "") < iso(now_utc()):
+        raise HTTPException(status_code=404, detail=f"Recording not available (kept for {CALL_REC_KEEP_DAYS} days only)")
+    path = CALL_REC_KEEP_DIR / r["audio_file"]
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Recording file missing")
+    return FileResponse(str(path), media_type="audio/ogg", headers={"Cache-Control": "private, max-age=3600"})
 
 
 @api.get("/settings/call-ai")
