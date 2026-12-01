@@ -16276,6 +16276,68 @@ async def _call_rec_cleanup(doc: dict) -> None:
                 pass
 
 
+CALL_REC_LEN_TOL_S = 8          # audio length vs the call's talk time: real recordings are within ~4 s
+CALL_REC_LEN_TOL_PCT = 0.20
+
+
+async def _audio_seconds(path: Path) -> Optional[float]:
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+        return round(float(out.decode().strip()), 1)
+    except Exception:
+        return None
+
+
+def _file_sha256(path: Path) -> Optional[str]:
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return None
+
+
+def _rec_len_ok(audio: Optional[float], talk: int) -> bool:
+    if not audio or not talk:
+        return True                  # can't tell -> don't block
+    return abs(audio - talk) <= max(CALL_REC_LEN_TOL_S, CALL_REC_LEN_TOL_PCT * talk)
+
+
+async def _rec_find_real_call(doc: dict, audio: float) -> Optional[dict]:
+    """The phone attached a file whose length doesn't fit the call. Find the executive's call
+    (within 20 min) whose talk time DOES fit and that has no recording yet - that is where the
+    file belongs. Only when exactly one call fits."""
+    start = _parse_call_dt(doc.get("call_start_at"))
+    if not start:
+        return None
+    lo, hi = iso(start - timedelta(minutes=20)), iso(start + timedelta(minutes=20))
+    cands = []
+    async for c in db.call_logs.find({"by_user_id": doc["user_id"], "at": {"$gte": lo, "$lte": hi},
+                                      "duration_seconds": {"$gt": 0}}, {"_id": 0}):
+        d = int(c.get("duration_seconds") or 0)
+        if abs(d - audio) > max(3, 0.06 * audio):
+            continue
+        if (c.get("ai_summary") or {}).get("summary"):
+            continue
+        cs = _parse_call_dt(c.get("call_start_at") or c.get("at"))
+        taken = False
+        async for r in db.call_recordings.find({"user_id": doc["user_id"], "id": {"$ne": doc["id"]}, "phone": c.get("phone"),
+                                                "status": {"$in": ["pending", "processing", "done"]}},
+                                               {"_id": 0, "call_start_at": 1}).sort("created_at", -1).limit(10):
+            rs = _parse_call_dt(r.get("call_start_at"))
+            if rs and cs and abs((rs - cs).total_seconds()) <= 15:
+                taken = True
+                break
+        if not taken:
+            cands.append(c)
+    return cands[0] if len(cands) == 1 else None
+
+
 async def _process_one_call_recording() -> bool:
     """Claim one waiting recording (atomic, safe across workers) and summarise it."""
     now = now_utc()
@@ -16308,6 +16370,43 @@ async def _process_one_call_recording() -> bool:
         await db.call_recordings.update_one({"id": rid}, {"$set": {"status": "failed", "error": "file missing"}})
         return True
     is_internal = doc.get("kind") == "internal"
+
+    # Is this file really THIS call's recording? Older app versions sometimes attached the file of a
+    # neighbouring call (another customer's summary on a call, 1 Dec 2026). Check length + duplicates.
+    if doc.get("audio_seconds") is None:
+        doc["audio_seconds"] = await _audio_seconds(src_path)
+        doc["sha256"] = await asyncio.to_thread(_file_sha256, src_path)
+        await db.call_recordings.update_one({"id": rid}, {"$set": {"audio_seconds": doc["audio_seconds"], "sha256": doc["sha256"]}})
+
+    async def _reject(why: str):
+        await _call_rec_cleanup(doc)
+        await db.call_recordings.update_one({"id": rid}, {"$set": {"status": "rejected", "error": why[:300], "file": None}})
+        logger.warning(f"call-ai: {rid[:8]} rejected: {why}")
+
+    if doc.get("sha256"):
+        twin = await db.call_recordings.find_one({"user_id": doc["user_id"], "sha256": doc["sha256"], "id": {"$ne": rid},
+                                                  "created_at": {"$lte": doc.get("created_at")}}, {"_id": 0, "id": 1})
+        if twin:
+            await _reject(f"same audio file as recording {twin['id'][:8]} (the phone attached one file to two calls)")
+            return True
+    talk = int(doc.get("duration_seconds") or 0)
+    if not is_internal and not _rec_len_ok(doc.get("audio_seconds"), talk):
+        real = await _rec_find_real_call(doc, float(doc["audio_seconds"]))
+        if real:
+            moved = {"phone": real.get("phone"), "call_start_at": real.get("call_start_at") or real.get("at"),
+                     "duration_seconds": int(real.get("duration_seconds") or 0)}
+            await db.call_recordings.update_one({"id": rid}, {"$set": {**moved, "reassigned_from": {
+                "phone": doc.get("phone"), "call_start_at": doc.get("call_start_at"), "duration_seconds": talk}}})
+            logger.info(f"call-ai: {rid[:8]} audio {doc['audio_seconds']}s doesn't fit call {doc.get('phone')} ({talk}s) "
+                        f"-> moved to call {moved['phone']} ({moved['duration_seconds']}s)")
+            doc.update(moved)
+        elif age_min < 30:
+            # the call it really belongs to may not have synced yet
+            await db.call_recordings.update_one({"id": rid}, {"$set": {"status": "pending", "next_try_at": iso(now + timedelta(minutes=3))}})
+            return True
+        else:
+            await _reject(f"audio is {doc['audio_seconds']}s but the call was {talk}s - not this call's recording")
+            return True
     start = _parse_call_dt(doc.get("call_start_at"))
     call = lead = None
     if not is_internal:
@@ -16344,15 +16443,20 @@ async def _process_one_call_recording() -> bool:
         prompt = _CALL_AI_INTERNAL_PROMPT.format(a=doc.get("user_name") or "a team member",
                                                  b=doc.get("other_name") or "a colleague", when=when)
     else:
+        # The CRM's name / enquiry for this number are only hints: when a phone attached the wrong file,
+        # stating the name as fact made the AI write a confident summary about the wrong person (1 Dec 2026).
         cust = ""
-        if lead:
-            cust = f" ({lead.get('customer_name') or 'customer'})"
         background = ""
+        hints = []
+        if lead and lead.get("customer_name"):
+            hints.append(f"the number is saved as '{str(lead.get('customer_name'))[:60]}'")
         if lead and lead.get("requirement"):
-            background = ("\nBACKGROUND from our CRM (NOT from this call - it may be old or wrong): this customer earlier "
-                          f"enquired about: {str(lead.get('requirement'))[:200]}. Use it ONLY to recognise product names "
-                          "that are actually spoken. NEVER put it in the summary, key points, products or anything else "
-                          "unless it is clearly said in THIS recording.")
+            hints.append(f"they earlier enquired about: {str(lead.get('requirement'))[:200]}")
+        if hints:
+            background = ("\nBACKGROUND from our CRM (NOT from this call - it may be old or wrong): " + "; ".join(hints) + ". "
+                          "Use it ONLY to recognise names and product names that are actually spoken. NEVER put the CRM "
+                          "name or enquiry in the summary, key points, customer_name, products or anything else unless "
+                          "it is clearly said in THIS recording.")
         prompt = _CALL_AI_PROMPT.format(exec_name=doc.get("user_name") or "the executive", cust=cust, when=when,
                                         background=background)
     try:
