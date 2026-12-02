@@ -19707,7 +19707,7 @@ async def get_docs_user(request: Request) -> dict:
 async def oms_missed_punches(request: Request):
     """Missed punch-outs (last 10 days, not yet fixed) for staff who have no CRM login and
     work inside the OMS: the media team (OMS 'media' login) and the packing team (OMS
-    'packaging' login). OMS admin sees both. OMS login only; read-only, attendance only."""
+    'packaging' login). Each team sees only its own people; nobody else sees it; read-only, attendance only."""
     auth = request.headers.get("Authorization", "")
     token = auth[7:] if auth.startswith("Bearer ") else ""
     try:
@@ -19718,14 +19718,14 @@ async def oms_missed_punches(request: Request):
         raise HTTPException(status_code=401, detail="OMS login required")
     ou = await oms_db.users.find_one({"id": pl["user_id"]}, {"_id": 0, "role": 1, "active": 1})
     role = (ou or {}).get("role")
-    if not ou or ou.get("active") is False or role not in ("media", "packaging", "admin"):
+    if not ou or ou.get("active") is False or role not in ("media", "packaging"):
         return {"people": []}
     ids: set = set()
-    depts = {"media": ["media"], "packaging": ["packing"], "admin": ["media", "packing"]}[role]
+    depts = {"media": ["media"], "packaging": ["packing"]}[role]
     for u in await db.users.find({"role": "staff", "active": {"$ne": False}, "department": {"$in": depts}},
                                  {"_id": 0, "id": 1}).to_list(200):
         ids.add(u["id"])
-    if role in ("packaging", "admin"):
+    if role == "packaging":
         # packing names linked in the OMS (some CRM records have no department set)
         for r in await oms_db.packing_staff_crm_map.find({}, {"_id": 0, "crm_user_id": 1}).to_list(300):
             if r.get("crm_user_id"):
