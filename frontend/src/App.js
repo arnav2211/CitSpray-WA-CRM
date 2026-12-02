@@ -29,6 +29,7 @@ import LeavesPage from "@/pages/Leaves";
 import TeamCalls from "@/pages/TeamCalls";
 import AiReports from "@/pages/AiReports";
 import { WaCallHost } from "@/pages/WaCall";
+import ForceAppUpdate from "@/components/ForceAppUpdate";
 import Promises from "@/pages/Promises";
 import WinBack from "@/pages/WinBack";
 import MyAttendance from "@/pages/MyAttendance";
@@ -90,6 +91,7 @@ export default function App() {
             <Route path="*" element={<Navigate to="/dashboard" replace />} />
           </Routes>
           <WaCallHost />
+          <ForceAppUpdate />
         </BrowserRouter>
         </CompanyProvider>
       </AuthProvider>

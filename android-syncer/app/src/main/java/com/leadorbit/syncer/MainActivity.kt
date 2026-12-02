@@ -406,6 +406,14 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun hasCall(): Boolean = CallActivity.inCallNow()
 
+        /** Installed versionCode, so the web can block an outdated app. */
+        @JavascriptInterface
+        fun appVersionCode(): Int = UpdateManager.currentVersionCode(this@MainActivity).toInt()
+
+        /** The web's "Download update" button. */
+        @JavascriptInterface
+        fun installUpdate() { runOnUiThread { UpdateManager.installLatest(this@MainActivity) } }
+
         /** Bring the WhatsApp call window back to the front. */
         @JavascriptInterface
         fun openCall() {
@@ -931,6 +939,8 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         // opening the app sends any calls not in the CRM yet
         if (appSetUp) try { CallReceiver.syncNow(this) } catch (e: Exception) { }
+        // the newest version is mandatory: check again every time the app comes back
+        UpdateManager.checkForUpdate(this)
         handler.removeCallbacks(tokenCheckRunnable)
         handler.post(tokenCheckRunnable)
     }

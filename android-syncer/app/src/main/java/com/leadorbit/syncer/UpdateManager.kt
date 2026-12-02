@@ -29,7 +29,12 @@ object UpdateManager {
         .readTimeout(120, TimeUnit.SECONDS)
         .build()
 
+    /** The open "update required" dialog (only one at a time). */
+    private var dialog: AlertDialog? = null
+    @Volatile private var lastApkUrl: String = ""
+
     fun checkForUpdate(activity: Activity) {
+        if (dialog?.isShowing == true) return
         Thread {
             try {
                 val request = Request.Builder().url(VERSION_URL).build()
@@ -43,6 +48,7 @@ object UpdateManager {
                     val notes = json.optString("notes", "")
                     if (apkUrl.isEmpty()) return@use
 
+                    lastApkUrl = apkUrl
                     val myCode = currentVersionCode(activity)
                     if (remoteCode > myCode) {
                         Handler(Looper.getMainLooper()).post {
@@ -58,7 +64,13 @@ object UpdateManager {
         }.start()
     }
 
-    private fun currentVersionCode(activity: Activity): Long {
+    /** Install the published APK now (the web page's "Download update" button). */
+    fun installLatest(activity: Activity) {
+        val url = lastApkUrl.ifEmpty { "https://crm.mangalamagro.in/api/uploads/app/leadorbit-latest.apk" }
+        downloadAndInstall(activity, url)
+    }
+
+    fun currentVersionCode(activity: Activity): Long {
         return try {
             val info = activity.packageManager.getPackageInfo(activity.packageName, 0)
             if (android.os.Build.VERSION.SDK_INT >= 28) info.longVersionCode
@@ -73,13 +85,22 @@ object UpdateManager {
             append("LeadOrbit $versionName is ready to install.")
             if (notes.isNotEmpty()) append("\n\nWhat's new:\n$notes")
         }
-        AlertDialog.Builder(activity)
-            .setTitle("App update available")
-            .setMessage(message)
-            .setCancelable(true)
-            .setPositiveButton("Install now") { _, _ -> downloadAndInstall(activity, apkUrl) }
-            .setNegativeButton("Later", null)
-            .show()
+        // Using the newest version is mandatory: no "Later", can't be dismissed.
+        // The button starts the download but keeps the dialog up; it closes only
+        // when the new version is installed (the app restarts on the new APK).
+        if (dialog?.isShowing == true) return
+        val d = AlertDialog.Builder(activity)
+            .setTitle("Update required")
+            .setMessage("$message\n\nThis version can no longer be used. Install the update to continue.")
+            .setCancelable(false)
+            .setPositiveButton("Install now", null)
+            .create()
+        d.setCanceledOnTouchOutside(false)
+        d.setOnShowListener {
+            d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { downloadAndInstall(activity, apkUrl) }
+        }
+        dialog = d
+        d.show()
     }
 
     private fun downloadAndInstall(activity: Activity, apkUrl: String) {
