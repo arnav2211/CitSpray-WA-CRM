@@ -5403,6 +5403,10 @@ async def whatsapp_send(body: WhatsAppSendInput, user: dict = Depends(get_curren
             "body": rendered_template_body if body.template_name else body.body,
             "to_phone": tp,
             "template_name": body.template_name,
+            # Kept so a failed template can be re-sent AS A TEMPLATE (same params).
+            **({"template_params": params_to_send,
+                "template_lang": tpl_meta.get("language") or body.template_lang or cfg["default_template_lang"]}
+               if body.template_name else {}),
             "status": api_result.get("status", "failed"),
             "wamid": api_result.get("wamid"),
             "error": api_result.get("error"),
@@ -5492,7 +5496,7 @@ class WASendContact(WAComposerBase):
     organization: Optional[str] = None
 
 
-async def _assert_chat_permitted(user: dict, lead_id: str) -> dict:
+async def _assert_chat_permitted(user: dict, lead_id: str, need_window: bool = True) -> dict:
     lead = await db.leads.find_one({"id": lead_id}, {"_id": 0})
     if not lead:
         raise HTTPException(status_code=404, detail="Lead not found")
@@ -5517,7 +5521,7 @@ async def _assert_chat_permitted(user: dict, lead_id: str) -> dict:
             within = (now_utc() - d) < timedelta(hours=24)
         except Exception:
             within = False
-    if not within:
+    if not within and need_window:
         raise HTTPException(status_code=400, detail="Outside the 24-hour customer service window — please use a template message")
     return {"lead": lead, "target_phone": target_phone}
 
@@ -5814,6 +5818,55 @@ async def whatsapp_react(body: ReactInput, user: dict = Depends(get_current_user
     return {"ok": True, "emoji": body.emoji or None, "reactions": reactions}
 
 
+def _template_params_from_text(tpl_body: Optional[str], rendered: Optional[str], n: int) -> Optional[List[str]]:
+    """Recover the params of an already-rendered template message (older messages
+    didn't store them) by matching the rendered text against the template body."""
+    if not tpl_body or not rendered or n <= 0:
+        return None
+    parts = _TPL_PLACEHOLDER_RX.split(tpl_body)
+    # split() with one capture group → [text, key, text, key, …, text]
+    rx, order = "", []
+    for i, p in enumerate(parts):
+        if i % 2 == 0:
+            rx += re.escape(p)
+        else:
+            rx += "(.+?)" if p.strip() not in order else "(?:.+?)"
+            if p.strip() not in order:
+                order.append(p.strip())
+    m = re.fullmatch(rx, rendered.strip(), re.S) or re.fullmatch(rx, rendered, re.S)
+    if not m:
+        return None
+    vals = dict(zip(order, m.groups()))
+    out = []
+    for k in range(1, n + 1):
+        if str(k) not in vals:
+            return None
+        out.append(vals[str(k)])
+    return out
+
+
+async def _resend_template(src: dict, lead: dict, target_phone: str, company: str) -> Dict[str, Any]:
+    """Re-send a failed template message as the SAME template (not as free text)."""
+    cfg = await get_wa_config(company)
+    name = src["template_name"]
+    tpl_meta = await _resolve_template_meta(name, src.get("template_lang") or cfg["default_template_lang"], company=company)
+    need = int(tpl_meta.get("params_required") or 0)
+    params = src.get("template_params")
+    if need == 0:
+        params = None
+    elif not params or len(params) != need:
+        params = _template_params_from_text(tpl_meta.get("body"), src.get("caption") or src.get("body"), need)
+        if not params:
+            first = lead.get("customer_name") or "there"
+            params = [first] * need
+    header = src.get("media_url") if src.get("media_type") == "image" else None
+    return await wa_send_template(
+        to_phone=target_phone, template_name=name,
+        lang_code=tpl_meta.get("language") or src.get("template_lang") or cfg["default_template_lang"],
+        body_params=params, company=company, header_image_url=header,
+    )
+
+
 @api.post("/whatsapp/resend")
 async def whatsapp_resend(body: ResendInput, user: dict = Depends(get_current_user)):
     """Retry sending a previously-failed outbound message. Picks up every field from the
@@ -5825,11 +5878,15 @@ async def whatsapp_resend(body: ResendInput, user: dict = Depends(get_current_us
         raise HTTPException(status_code=400, detail="Only outbound messages can be resent")
     if src.get("status") not in ("failed",):
         raise HTTPException(status_code=400, detail=f"Only failed messages can be resent (current status: {src.get('status')})")
-    ctx = await _assert_chat_permitted(user, src["lead_id"])
-    target_phone = ctx["target_phone"]
+    is_tpl = bool(src.get("template_name"))
+    # Templates are allowed outside the 24h window — only free text needs it.
+    ctx = await _assert_chat_permitted(user, src["lead_id"], need_window=not is_tpl)
+    target_phone = src.get("to_phone") or ctx["target_phone"]
     _co = normalize_company(ctx["lead"].get("company"))
     reply_to_wamid = src.get("reply_to_wamid")
-    if src.get("media_type") in ("image", "video", "document"):
+    if is_tpl:
+        api_result = await _resend_template(src, ctx["lead"], target_phone, _co)
+    elif src.get("media_type") in ("image", "video", "document"):
         api_result = await wa_send_media(target_phone, src["media_type"], src.get("media_url"),
                                          caption=src.get("caption"), filename=src.get("filename"),
                                          reply_to_wamid=reply_to_wamid, company=_co)
