@@ -584,7 +584,7 @@ function AttendanceCalendar({ p }) {
   }
   const legend = [
     ["present", "Present"], ["half_day", "Half Day"], ["missing_punch_out", "No Punch-Out"],
-    ["early_exit", "Early Exit"], ["leave_approved", "Leave"], ["absent_uninformed", "Absent"],
+    ["early_exit", "Early Exit"], ["leave_approved", "Leave"], ["absent_informed", "Informed Absent"], ["absent_uninformed", "Absent"],
     ["weekly_off", "Sunday Paid"], ["weekly_off_unpaid", "Sunday Unpaid"], ["holiday", "Holiday"], ["wfh", "WFH"],
   ];
   return (
@@ -650,7 +650,7 @@ function SalarySheetContent({ p }) {
       <div className="sheet-summary text-[11px] mb-3 font-mono flex items-center justify-between gap-3 flex-wrap">
         <span>
           Present: <b>{c.present}</b> · Half days: <b>{(c.half_day || 0) + (c.missing_punch_out || 0)}</b> ·
-          Approved leave: <b>{c.leave_approved || 0}</b> · Uninformed absent: <b>{c.absent_uninformed || 0}</b> ·
+          Approved leave: <b>{c.leave_approved || 0}</b> · Informed absent: <b>{c.absent_informed || 0}</b> · Uninformed absent: <b>{c.absent_uninformed || 0}</b> ·
           Sundays paid: <b>{c.weekly_off || 0}</b> · Sundays unpaid: <b>{c.sunday_unpaid || 0}</b> ·
           Late arrivals (after 10:30): <b>{c.late || 0}</b> · Total worked: <b>{totalHours.toFixed(1)}h</b>
         </span>
@@ -817,7 +817,7 @@ export function SalaryVoucher({ p }) {
             </tr>
             <tr className="border-b border-black">
               <td className="py-1.5 px-2 border-r border-black">
-                Present {c.present || 0} · Half {(c.half_day || 0) + (c.missing_punch_out || 0)} · Leave {c.leave_approved || 0} · Absent {c.absent_uninformed || 0}
+                Present {c.present || 0} · Half {(c.half_day || 0) + (c.missing_punch_out || 0)} · Leave {c.leave_approved || 0}{c.absent_informed ? ` · Informed absent ${c.absent_informed}` : ""} · Absent {c.absent_uninformed || 0}
               </td>
               <td className="py-1.5 px-2 text-right font-mono">{inr(p.pro_rated_target_salary)}</td>
             </tr>

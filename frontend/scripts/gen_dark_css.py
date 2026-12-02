@@ -196,6 +196,8 @@ def main() -> None:
             for m in TOKEN.finditer(f.read_text(encoding="utf-8", errors="ignore")):
                 found.add((m.group(1), m.group(2)))
     out = [__doc__.replace("*/", "").join(["/* ", " */"]), "",
+           "/* Screen only: printouts (vouchers, sheets, PIs) always come out exactly as in light mode. */",
+           "@media screen {",
            f"html.dark body {{ background: {PAGE}; color: #E5E7EB; }}",
            "html.dark h1, html.dark h2, html.dark h3, html.dark h4, html.dark h5 { color: #F3F4F6; }",
            "html.dark input:not([type=checkbox]):not([type=radio]):not([type=range]), html.dark textarea, html.dark select {"
@@ -226,6 +228,7 @@ def main() -> None:
         out.append(f"{sel} {{ {prop}: {value}; }}")
         n += 1
     out.append(CHAT_CSS)
+    out.append("}  /* @media screen */")
     OUT.write_text("\n".join(out) + "\n", encoding="utf-8")
     print(f"wrote {OUT} with {n} rules")
 

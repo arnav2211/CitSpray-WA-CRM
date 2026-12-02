@@ -7,6 +7,8 @@ Under <html class="dark"> each of those gets a dark counterpart: surfaces go dar
 light, pale tinted backgrounds become a deep tint of the same hue. Bright brand colours (buttons,
 badges) are left alone. */
 
+/* Screen only: printouts (vouchers, sheets, PIs) always come out exactly as in light mode. */
+@media screen {
 html.dark body { background: #0B0F17; color: #E5E7EB; }
 html.dark h1, html.dark h2, html.dark h3, html.dark h4, html.dark h5 { color: #F3F4F6; }
 html.dark input:not([type=checkbox]):not([type=radio]):not([type=range]), html.dark textarea, html.dark select { background-color: #0F1623; color: #E5E7EB; border-color: #334155; }
@@ -178,6 +180,7 @@ html.dark .disabled\:bg-gray-100:disabled { background-color: #1A2232; }
 html.dark .disabled\:bg-gray-50:disabled { background-color: #0F1623; }
 html.dark .disabled\:text-gray-400:disabled { color: #7F8A9C; }
 html.dark .hover\:bg-\[\#D4F0D2\]:hover { background-color: #1C392C; }
+html.dark .hover\:bg-\[\#EDE9FE\]:hover { background-color: #191550; }
 html.dark .hover\:bg-\[\#EEF3FF\]:hover { background-color: #0E2252; }
 html.dark .hover\:bg-\[\#F5F3FF\]:hover { background-color: #161352; }
 html.dark .hover\:bg-\[\#FDECEC\]:hover { background-color: #3C1824; }
@@ -185,6 +188,7 @@ html.dark .hover\:bg-\[\#FFE9CC\]:hover { background-color: #41301F; }
 html.dark .hover\:bg-amber-100:hover { background-color: #3F3321; }
 html.dark .hover\:bg-amber-50:hover { background-color: #312B23; }
 html.dark .hover\:bg-blue-50:hover { background-color: #172744; }
+html.dark .hover\:bg-emerald-50:hover { background-color: #112F34; }
 html.dark .hover\:bg-gray-100:hover { background-color: #1A2232; }
 html.dark .hover\:bg-gray-200:hover { background-color: #263042; }
 html.dark .hover\:bg-gray-50:hover { background-color: #0F1623; }
@@ -238,3 +242,4 @@ html.dark [data-testid="chat-page"] [data-testid="chat-composer"] .bg-white { ba
 html.dark [data-testid="chat-page"] [data-testid="chat-composer"] .text-gray-500, html.dark [data-testid="chat-page"] [data-testid="chat-composer"] .text-gray-600 { color: #AEBAC1; }
 html.dark [data-testid="chat-page"] ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.16); }
 
+}  /* @media screen */

@@ -12,6 +12,20 @@ export function applyTheme(t) {
   if (meta) meta.setAttribute("content", dark ? "#0B0F17" : "#ffffff");
 }
 
+/* Printouts never follow the theme: drop dark mode while printing, put it back after. */
+if (typeof window !== "undefined" && !window.__themePrintHook) {
+  window.__themePrintHook = true;
+  let wasDark = false;
+  window.addEventListener("beforeprint", () => {
+    wasDark = document.documentElement.classList.contains("dark");
+    if (wasDark) { document.documentElement.classList.remove("dark"); document.documentElement.style.colorScheme = "light"; }
+  });
+  window.addEventListener("afterprint", () => {
+    if (wasDark) { document.documentElement.classList.add("dark"); document.documentElement.style.colorScheme = "dark"; }
+    wasDark = false;
+  });
+}
+
 export function ThemeProvider({ children }) {
   const [theme, setThemeState] = useState(() => {
     try { return localStorage.getItem("theme") === "dark" ? "dark" : "light"; } catch { return "light"; }
