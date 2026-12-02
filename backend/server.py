@@ -19703,6 +19703,50 @@ async def get_docs_user(request: Request) -> dict:
     return await get_current_user(request)
 
 
+@api.get("/attendance/oms-missed-punches")
+async def oms_missed_punches(request: Request):
+    """Missed punch-outs (last 10 days, not yet fixed) for staff who have no CRM login and
+    work inside the OMS: the media team (OMS 'media' login) and the packing team (OMS
+    'packaging' login). OMS admin sees both. OMS login only; read-only, attendance only."""
+    auth = request.headers.get("Authorization", "")
+    token = auth[7:] if auth.startswith("Bearer ") else ""
+    try:
+        pl = jwt.decode(token, os.environ.get("OMS_JWT_SECRET", "9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c"), algorithms=["HS256"])
+    except Exception:
+        raise HTTPException(status_code=401, detail="OMS login required")
+    if not pl.get("user_id") or pl.get("svc") or pl.get("sub"):
+        raise HTTPException(status_code=401, detail="OMS login required")
+    ou = await oms_db.users.find_one({"id": pl["user_id"]}, {"_id": 0, "role": 1, "active": 1})
+    role = (ou or {}).get("role")
+    if not ou or ou.get("active") is False or role not in ("media", "packaging", "admin"):
+        return {"people": []}
+    ids: set = set()
+    depts = {"media": ["media"], "packaging": ["packing"], "admin": ["media", "packing"]}[role]
+    for u in await db.users.find({"role": "staff", "active": {"$ne": False}, "department": {"$in": depts}},
+                                 {"_id": 0, "id": 1}).to_list(200):
+        ids.add(u["id"])
+    if role in ("packaging", "admin"):
+        # packing names linked in the OMS (some CRM records have no department set)
+        for r in await oms_db.packing_staff_crm_map.find({}, {"_id": 0, "crm_user_id": 1}).to_list(300):
+            if r.get("crm_user_id"):
+                ids.add(r["crm_user_id"])
+    now = _ist_now()
+    yday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    since = (now - timedelta(days=10)).strftime("%Y-%m-%d")
+    people = []
+    for u in await db.users.find({"id": {"$in": list(ids)}, "active": {"$ne": False}}, {"_id": 0}).to_list(200):
+        try:
+            recent = await _my_attendance_days(u, since, yday)
+        except Exception:
+            continue
+        miss = [{"date": d["date"], "weekday": d["weekday"], "punch_in": d["punch_in"]}
+                for d in recent["days"] if d["status"] == "missing_punch_out"]
+        if miss:
+            people.append({"name": u.get("name"), "department": u.get("department"), "missing_punch_out": miss})
+    people.sort(key=lambda p: p["name"] or "")
+    return {"people": people}
+
+
 def _safe_name(s: str) -> str:
     s = re.sub(r"[\\/:*?\"<>|]+", " ", s or "").strip()
     return re.sub(r"\s+", " ", s)[:120] or "document"
