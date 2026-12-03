@@ -9,6 +9,7 @@ import {
   Paperclip, Image as ImageIcon, VideoCamera, FileText, Microphone, MapPin, IdentificationCard, Stop,
   DownloadSimple, Question, ChatTeardropText, CaretLeft, QrCode, PhoneCall, CalendarBlank, Check, Clock, Star,
   Sparkle, Camera, UploadSimple, Globe,
+  PencilSimple,
 } from "@phosphor-icons/react";
 import { IntlAddLeadModal } from "@/components/InternationalPanel";
 import { WaCallButton, WaBlockMenu } from "@/components/WaCallButton";
@@ -2200,7 +2201,9 @@ function ChatThread({ conv, user, execs, onClose, onChanged, initialTab, initial
             </div>
             {panelTab === "details" ? (
             <div className="p-4 space-y-4 text-sm overflow-y-auto">
-              <InfoRow label="Customer">{conv.customer_name || "—"}</InfoRow>
+              <InfoRow label="Customer">
+                <NameAliasEditor conv={conv} canEdit={canMessage} onSaved={() => onChanged?.()} />
+              </InfoRow>
               <InfoRow label="Phone">
                 {conv.phone ? (
                   <a href={`tel:${conv.phone}`} className="font-mono hover:underline hover:text-blue-600">
@@ -2796,6 +2799,65 @@ function HeaderTags({ tags, label, onEdit }) {
             </div>
           )}
         </>
+      )}
+    </div>
+  );
+}
+
+/* Customer name + aliases (other names the customer goes by; searchable), editable by
+   whoever can message this lead. Same fields as the Leads page drawer. */
+function NameAliasEditor({ conv, canEdit, onSaved }) {
+  const [editing, setEditing] = useState(false);
+  const [name, setName] = useState("");
+  const [aliases, setAliases] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [shown, setShown] = useState({ name: conv.customer_name, aliases: conv.aliases || [] });
+  useEffect(() => { setShown({ name: conv.customer_name, aliases: conv.aliases || [] }); setEditing(false); },
+    [conv.id, conv.customer_name, conv.aliases]);
+  const start = () => { setName(shown.name || ""); setAliases((shown.aliases || []).join(", ")); setEditing(true); };
+  const save = async () => {
+    const list = aliases.split(",").map((x) => x.trim()).filter(Boolean);
+    setSaving(true);
+    try {
+      const { data } = await api.patch(`/leads/${conv.id}`, { customer_name: name.trim() || shown.name, aliases: list });
+      setShown({ name: data?.customer_name ?? (name.trim() || shown.name), aliases: data?.aliases ?? list });
+      setEditing(false);
+      toast.success("Name updated");
+      onSaved?.();
+    } catch (e) { toast.error(errMsg(e)); }
+    finally { setSaving(false); }
+  };
+  if (editing) {
+    return (
+      <div className="space-y-2" data-testid="chat-name-editor">
+        <input autoFocus value={name} onChange={(e) => setName(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter") save(); if (e.key === "Escape") setEditing(false); }}
+          className="w-full border border-gray-300 px-2 py-1.5 text-sm font-bold" placeholder="Customer name" data-testid="chat-edit-name-input" />
+        <input value={aliases} onChange={(e) => setAliases(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter") save(); if (e.key === "Escape") setEditing(false); }}
+          className="w-full border border-gray-300 px-2 py-1.5 text-xs" placeholder="Aliases, comma-separated (e.g. Mr Steel, Steel Buyer)" data-testid="chat-edit-aliases-input" />
+        <div className="flex gap-2">
+          <button onClick={save} disabled={saving}
+            className="bg-[#002FA7] text-white px-3 py-1 text-[10px] uppercase tracking-widest font-bold disabled:opacity-50" data-testid="chat-save-name-btn">
+            {saving ? "Saving…" : "Save"}
+          </button>
+          <button onClick={() => setEditing(false)} className="border border-gray-300 px-3 py-1 text-[10px] uppercase tracking-widest font-bold">Cancel</button>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div>
+      <div className="flex items-center gap-1.5">
+        <span>{shown.name || "—"}</span>
+        {canEdit && (
+          <button onClick={start} className="text-gray-400 hover:text-[#002FA7] p-0.5" title="Edit name + aliases" data-testid="chat-edit-name-btn">
+            <PencilSimple size={13} />
+          </button>
+        )}
+      </div>
+      {(shown.aliases || []).length > 0 && (
+        <div className="text-xs text-gray-500 mt-0.5" data-testid="chat-aliases-display">aka {shown.aliases.join(" · ")}</div>
       )}
     </div>
   );
