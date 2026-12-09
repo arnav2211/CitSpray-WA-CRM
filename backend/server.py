@@ -4263,6 +4263,11 @@ async def sync_call_batch(body: CallSyncBatchInput, user: dict = Depends(get_cur
         # A "New Call Lead" may ONLY be created when the number truly does not
         # exist in LeadOrbit — repeated calls must stack on the existing lead.
         lead = await _find_lead_by_phone(norm, company=company)
+        if not lead and user.get("role") == "admin":
+            # Owner decision 2026-12-09: the admin phones are personal phones - lots of
+            # non-business calls. Their calls sync only onto leads that already exist;
+            # an unknown number never becomes a "New Call Lead" (executives unchanged).
+            continue
         if not lead:
             lead_id = str(uuid.uuid4())
             lead_doc = {
