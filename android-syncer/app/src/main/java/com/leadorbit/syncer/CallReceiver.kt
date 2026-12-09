@@ -53,6 +53,13 @@ class CallReceiver : BroadcastReceiver() {
         if (TelephonyManager.ACTION_PHONE_STATE_CHANGED == action) {
             val state = intent.getStringExtra(TelephonyManager.EXTRA_STATE)
 
+            // Caller ID: who is this number in the CRM (card over the call screen + "Open chat" on the PC)
+            try {
+                @Suppress("DEPRECATION")
+                val number = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)
+                CallerId.onPhoneState(context, state, number)
+            } catch (e: Exception) { android.util.Log.w("CallReceiver", "caller id: ${e.message}") }
+
             // IDLE state occurs when a call gets disconnected (incoming or outgoing)
             if (TelephonyManager.EXTRA_STATE_IDLE == state) {
                 // Trigger a fast, one-time sync task immediately

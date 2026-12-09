@@ -18079,15 +18079,121 @@ async def my_ringing_wa_calls(user: dict = Depends(get_current_user)):
     return out
 
 
+# ---------- Normal (SIM) phone calls: caller ID on the phone + "Open chat" on the PC ----------
+# The app reports ringing / answered / ended for the phone's own calls; the CRM says who
+# the number is. Read-only lookups on the canonical phone forms ($in = index hit).
+class LivePhoneCallInput(BaseModel):
+    phone: str
+    state: Literal["ringing", "offhook", "idle"]
+    direction: Optional[Literal["incoming", "outgoing"]] = None
+
+
+async def _caller_card(user: dict, phone: str) -> dict:
+    """Who is this number, for this user: lead + owner + last order. Executives see a lead
+    owned by someone else only as name + owner (they can't open that chat)."""
+    norm = normalize_phone_display(phone) or phone
+    companies = [normalize_company(user.get("company"))]
+    if user.get("role") == "admin":
+        companies = [DEFAULT_COMPANY] + [c for c in ("fragvansh",) if c != DEFAULT_COMPANY]
+    lead = None
+    for co in companies:
+        lead = await _find_lead_by_phone(norm, company=co)
+        if lead:
+            break
+    out: Dict[str, Any] = {"phone": norm, "known": bool(lead)}
+    if not lead:
+        return out
+    mine = user.get("role") == "admin" or lead.get("assigned_to") == user["id"]
+    owner = await db.users.find_one({"id": lead.get("assigned_to")}, {"_id": 0, "name": 1}) if lead.get("assigned_to") else None
+    out.update({"lead_id": lead["id"], "name": lead.get("customer_name") or norm, "owner": (owner or {}).get("name"),
+                "company": normalize_company(lead.get("company")), "can_open": mine, "status": lead.get("status")})
+    if mine:
+        out["requirement"] = (lead.get("requirement") or "")[:140]
+        try:
+            d10 = re.sub(r"\D", "", norm)[-10:]
+            cust_ids = [c["id"] async for c in oms_db.customers.find(
+                {"phone_numbers": {"$in": ["+91" + d10, d10, "91" + d10]}}, {"_id": 0, "id": 1})]
+            if cust_ids:
+                o = await oms_db.orders.find_one({"customer_id": {"$in": cust_ids}, "status": {"$ne": "cancelled"}},
+                                                 {"_id": 0, "order_number": 1, "created_at": 1, "grand_total": 1, "items": 1},
+                                                 sort=[("created_at", -1)])
+                if o:
+                    items = ", ".join(str(i.get("product_name") or "").strip() for i in (o.get("items") or [])[:2])
+                    out["last_order"] = f"{o.get('order_number')} · {str(o.get('created_at'))[:10]} · {items}"[:120]
+        except Exception as e:
+            logger.warning(f"caller card OMS lookup failed: {e}")
+    return out
+
+
+@api.post("/calls/live")
+async def report_live_phone_call(body: LivePhoneCallInput, user: dict = Depends(get_current_user)):
+    """The phone app: a SIM call on my phone is ringing / answered (or dialled) / over.
+    Answers with the caller card for the on-screen caller ID."""
+    now = iso(now_utc())
+    if body.state == "idle":
+        await db.live_phone_calls.update_many({"user_id": user["id"], "state": {"$ne": "ended"}},
+                                              {"$set": {"state": "ended", "ended_at": now, "updated_at": now}})
+        return {"ok": True}
+    card = await _caller_card(user, body.phone)
+    prev = await db.live_phone_calls.find_one({"user_id": user["id"], "state": {"$ne": "ended"}}, {"_id": 0})
+    if prev and prev.get("phone") == card["phone"]:
+        upd = {"state": body.state, "updated_at": now}
+        if body.state == "offhook" and not prev.get("answered_at"):
+            upd["answered_at"] = now
+        await db.live_phone_calls.update_one({"id": prev["id"]}, {"$set": upd})
+    else:
+        if prev:
+            await db.live_phone_calls.update_one({"id": prev["id"]}, {"$set": {"state": "ended", "ended_at": now}})
+        await db.live_phone_calls.insert_one({
+            "id": str(uuid.uuid4()), "user_id": user["id"], "phone": card["phone"], "state": body.state,
+            "direction": body.direction or ("incoming" if body.state == "ringing" else "outgoing"),
+            "lead_id": card.get("lead_id") if card.get("can_open") else None, "name": card.get("name"),
+            "company": card.get("company"), "started_at": now, "updated_at": now,
+            "answered_at": now if body.state == "offhook" else None,
+        })
+    return {"ok": True, "card": card}
+
+
+@api.post("/calls/live/create-lead")
+async def live_call_create_lead(body: PhoneInput, user: dict = Depends(get_current_user)):
+    """'Not in CRM' on the caller ID -> make the lead now (same shape as the call-sync
+    'New Call Lead'; the call log stacks on it after the call)."""
+    if user["role"] == "data_entry":
+        raise HTTPException(status_code=403, detail="Not allowed")
+    norm = normalize_phone_display(body.phone)
+    if not norm:
+        raise HTTPException(status_code=400, detail="Invalid phone")
+    company = normalize_company(user.get("company"))
+    lead = await _find_lead_by_phone(norm, company=company)
+    if not lead:
+        ts = iso(now_utc())
+        lead = {"id": str(uuid.uuid4()), "company": company, "phone": norm, "customer_name": f"New Call Lead {norm}",
+                "status": "new", "source": "Auto-Created", "assigned_to": user["id"], "created_at": ts,
+                "requirement": "Created from the caller ID during a call", "last_action_at": ts, "sort_at": ts}
+        await db.leads.insert_one(dict(lead))
+        await log_activity(user["id"], "lead_created", lead["id"], {"source": "Auto-Created", "phone": norm, "via": "caller_id"})
+    await db.live_phone_calls.update_many({"user_id": user["id"], "state": {"$ne": "ended"}, "phone": norm},
+                                          {"$set": {"lead_id": lead["id"], "name": lead.get("customer_name")}})
+    return {"ok": True, "lead_id": lead["id"], "name": lead.get("customer_name")}
+
+
 @api.get("/wa-calls/mine/active")
 async def my_active_wa_call(user: dict = Depends(get_current_user)):
     """The WhatsApp call I'm on right now (answered on my phone, or my outgoing call) - the
-    website shows a bar with "Open chat" on my PC/laptop while it lasts."""
+    website shows a bar with "Open chat" on my PC/laptop while it lasts. When there's no
+    WhatsApp call, my live normal phone call (kind="phone") is returned instead."""
     since = iso(now_utc() - timedelta(hours=2))
     c = await db.wa_calls.find_one({"answered_by": user["id"], "status": {"$in": ["answering", "active", "dialing", "ringing_remote"]},
                                     "created_at": {"$gte": since}}, {"_id": 0}, sort=[("created_at", -1)])
     if not c:
-        return {"call": None}
+        p = await db.live_phone_calls.find_one({"user_id": user["id"], "state": {"$in": ["ringing", "offhook"]},
+                                                "updated_at": {"$gte": iso(now_utc() - timedelta(hours=3))}},
+                                               {"_id": 0}, sort=[("started_at", -1)])
+        if not p:
+            return {"call": None}
+        return {"call": {"id": p["id"], "kind": "phone", "name": p.get("name"), "from": p.get("phone"),
+                         "lead_id": p.get("lead_id"), "company": p.get("company"), "direction": p.get("direction"),
+                         "status": "active" if p.get("state") == "offhook" else "ringing", "accepted_at": p.get("answered_at")}}
     out = _wa_call_public(c)
     out["direction"] = c.get("direction") or "incoming"
     return {"call": out}
