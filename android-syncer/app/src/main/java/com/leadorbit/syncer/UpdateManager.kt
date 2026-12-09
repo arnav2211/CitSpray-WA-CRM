@@ -2,7 +2,12 @@ package com.leadorbit.syncer
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.PendingIntent
 import android.app.ProgressDialog
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.pm.PackageInstaller
+import android.os.Build
 import android.content.Intent
 import android.net.Uri
 import android.os.Handler
@@ -32,6 +37,9 @@ object UpdateManager {
     /** The open "update required" dialog (only one at a time). */
     private var dialog: AlertDialog? = null
     @Volatile private var lastApkUrl: String = ""
+    @Volatile private var downloading = false
+    private var autoStarted = false
+    const val ACTION_RESULT = "com.leadorbit.syncer.UPDATE_RESULT"
 
     fun checkForUpdate(activity: Activity) {
         if (dialog?.isShowing == true) return
@@ -101,9 +109,13 @@ object UpdateManager {
         }
         dialog = d
         d.show()
+        // start on its own - nobody has to tap anything (the button is only a retry)
+        if (!autoStarted) { autoStarted = true; downloadAndInstall(activity, apkUrl) }
     }
 
     private fun downloadAndInstall(activity: Activity, apkUrl: String) {
+        if (downloading) return
+        downloading = true
         @Suppress("DEPRECATION")
         val progress = ProgressDialog(activity).apply {
             setMessage("Downloading update…")
@@ -130,9 +142,10 @@ object UpdateManager {
                 error = e.message
             }
             Handler(Looper.getMainLooper()).post {
-                progress.dismiss()
+                downloading = false
+                try { progress.dismiss() } catch (e: Exception) { }
                 if (apkFile != null) {
-                    launchInstaller(activity, apkFile)
+                    installSilently(activity, apkFile)
                 } else {
                     AlertDialog.Builder(activity)
                         .setTitle("Download failed")
@@ -144,7 +157,38 @@ object UpdateManager {
         }.start()
     }
 
-    private fun launchInstaller(activity: Activity, apkFile: File) {
+    /**
+     * Install through PackageInstaller. On Android 12+ an app may update ITSELF with no
+     * prompt once it is the app that installed the current version - so from the 2nd
+     * update on, updates go in by themselves. The first time (or on phones that don't
+     * allow it) Android asks once; UpdateResultReceiver shows that screen.
+     */
+    private fun installSilently(activity: Activity, apkFile: File) {
+        try {
+            val installer = activity.packageManager.packageInstaller
+            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+            params.setAppPackageName(activity.packageName)
+            if (Build.VERSION.SDK_INT >= 31) params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            val id = installer.createSession(params)
+            installer.openSession(id).use { session ->
+                session.openWrite("base.apk", 0, apkFile.length()).use { out ->
+                    apkFile.inputStream().use { it.copyTo(out) }
+                    session.fsync(out)
+                }
+                val i = Intent(activity, UpdateResultReceiver::class.java).setAction(ACTION_RESULT)
+                    .putExtra("apk_path", apkFile.absolutePath)
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                session.commit(PendingIntent.getBroadcast(activity, id, i, flags).intentSender)
+            }
+            android.widget.Toast.makeText(activity, "Installing the update…", android.widget.Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            android.util.Log.w("UpdateManager", "session install failed, using the installer screen: ${e.message}")
+            launchInstaller(activity, apkFile)
+        }
+    }
+
+    /** Old way: the system's install screen (fallback). */
+    fun launchInstaller(activity: Context, apkFile: File) {
         try {
             val uri: Uri = FileProvider.getUriForFile(
                 activity, activity.packageName + ".fileprovider", apkFile
@@ -162,6 +206,41 @@ object UpdateManager {
                 "Could not open installer: ${e.message}",
                 android.widget.Toast.LENGTH_LONG
             ).show()
+        }
+    }
+}
+
+/** PackageInstaller results + "the app was just updated" (restart the background service and reopen). */
+class UpdateResultReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            if (context.getSharedPreferences("CRM_PREFS", Context.MODE_PRIVATE).getString("auth_token", null) != null) {
+                try {
+                    val svc = Intent(context, NotificationSyncService::class.java).setAction(NotificationSyncService.ACTION_START)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(svc) else context.startService(svc)
+                } catch (e: Exception) { }
+            }
+            // reopen the app on the new version (allowed: the app may draw over other apps)
+            try {
+                context.startActivity(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (e: Exception) { }
+            return
+        }
+        if (intent.action != UpdateManager.ACTION_RESULT) return
+        when (val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                @Suppress("DEPRECATION")
+                val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return
+                confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                try { context.startActivity(confirm) } catch (e: Exception) { }
+            }
+            PackageInstaller.STATUS_SUCCESS -> { }
+            else -> {
+                android.util.Log.w("UpdateManager", "install failed $status: ${intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)}")
+                val path = intent.getStringExtra("apk_path") ?: return
+                val f = File(path)
+                if (f.exists()) UpdateManager.launchInstaller(context, f)
+            }
         }
     }
 }

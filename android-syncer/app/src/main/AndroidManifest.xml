@@ -117,6 +117,13 @@
             android:name=".NotificationActionReceiver"
             android:exported="false" />
 
+        <!-- self-update: PackageInstaller results + reopen after the app was updated -->
+        <receiver android:name=".UpdateResultReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
         <!-- FileProvider so the system installer can read the downloaded update APK -->
         <provider
             android:name="androidx.core.content.FileProvider"
