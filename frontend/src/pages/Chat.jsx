@@ -2643,12 +2643,12 @@ function ContactSendModal({ onClose, onSend, sending, lead }) {
 // Generates and previews a UPI Payment QR, then sends it as a WA image with
 // the bank details as caption. Spec: GST | Without GST tabs, dynamic amount,
 // account picker (only shown when admin has added > 1 account in the bucket).
-// Cashfree keeps 2.36%; the customer is charged enough that we receive at least the typed
+// Cashfree keeps 1.95% + GST = 2.301% (from our settlements); the customer is charged enough that we receive at least the typed
 // amount, rounded up to the next rupee (backend does the same maths and is the source of truth).
 function cashfreeCharge(amount) {
   const paise = Math.round(Number(amount) * 100);
   if (!Number.isFinite(paise) || paise <= 0) return 0;
-  return Math.ceil((paise * 10000) / (9764 * 100));
+  return Math.ceil((paise * 1000000) / (976990 * 100));
 }
 
 function PaymentLinkModal({ onClose, onSend, sending }) {
@@ -2657,7 +2657,7 @@ function PaymentLinkModal({ onClose, onSend, sending }) {
   const n = Number(amount);
   const valid = Number.isFinite(n) && n > 0;
   const charge = valid ? cashfreeCharge(n) : 0;
-  const receive = valid ? Math.round(charge * 0.9764 * 100) / 100 : 0;
+  const receive = valid ? Math.round(charge * 0.97699 * 100) / 100 : 0;
   const submit = () => {
     if (!valid) { toast.error("Enter the amount you want to receive"); return; }
     onSend({ amount: n, purpose: purpose.trim() || undefined });
@@ -2682,7 +2682,7 @@ function PaymentLinkModal({ onClose, onSend, sending }) {
         {valid && (
           <div className="border border-green-300 bg-green-50 px-3 py-2 text-sm" data-testid="plink-quote">
             Customer pays <b>₹{charge.toLocaleString("en-IN")}</b>
-            <div className="text-xs text-gray-600 mt-0.5">Includes Cashfree's 2.36% (rounded up), so ≈ ₹{receive.toLocaleString("en-IN")} reaches us.</div>
+            <div className="text-xs text-gray-600 mt-0.5">Includes Cashfree's fee of 1.95% + GST (rounded up), so ≈ ₹{receive.toLocaleString("en-IN")} reaches us.</div>
           </div>
         )}
         <div className="text-xs text-gray-500">The customer gets a "Pay ₹" button on WhatsApp (UPI, card or net banking).</div>
