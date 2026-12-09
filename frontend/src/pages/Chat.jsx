@@ -8,7 +8,7 @@ import {
   Funnel, Lightning, ArrowsLeftRight, X, Tag, NotePencil, Info,
   Paperclip, Image as ImageIcon, VideoCamera, FileText, Microphone, MapPin, IdentificationCard, Stop,
   DownloadSimple, Question, ChatTeardropText, CaretLeft, QrCode, PhoneCall, CalendarBlank, Check, Clock, Star,
-  Sparkle, Camera, UploadSimple, Globe,
+  Sparkle, Camera, UploadSimple, Globe, CurrencyInr,
   PencilSimple,
 } from "@phosphor-icons/react";
 import { IntlAddLeadModal } from "@/components/InternationalPanel";
@@ -2057,6 +2057,7 @@ function ChatThread({ conv, user, execs, onClose, onChanged, initialTab, initial
                       <button onClick={() => { setAttachMode("location"); setShowAttach(false); }} className="w-full flex items-center gap-2 px-3 py-2 hover:bg-gray-50 text-sm border-t border-gray-100" data-testid="attach-location"><MapPin size={16} className="text-[#0891B2]" /> Location</button>
                       <button onClick={() => { setAttachMode("contact"); setShowAttach(false); }} className="w-full flex items-center gap-2 px-3 py-2 hover:bg-gray-50 text-sm" data-testid="attach-contact"><IdentificationCard size={16} className="text-[#15803D]" /> Contact</button>
                       <button onClick={() => { setAttachMode("payment_qr"); setShowAttach(false); }} className="w-full flex items-center gap-2 px-3 py-2 hover:bg-gray-50 text-sm border-t border-gray-100" data-testid="attach-payment-qr"><QrCode size={16} className="text-[#002FA7]" /> Payment QR</button>
+                      <button onClick={() => { setAttachMode("payment_link"); setShowAttach(false); }} className="w-full flex items-center gap-2 px-3 py-2 hover:bg-gray-50 text-sm" data-testid="attach-payment-link"><CurrencyInr size={16} weight="bold" className="text-[#15803D]" /> Payment link</button>
                       <button onClick={sendCallButton} disabled={sending} className="w-full flex items-center gap-2 px-3 py-2 hover:bg-gray-50 text-sm border-t border-gray-100" data-testid="attach-call-button"><PhoneCall size={16} weight="fill" className="text-[#25D366]" /> Call button</button>
                     </div>
                   )}
@@ -2481,6 +2482,30 @@ function ChatThread({ conv, user, execs, onClose, onChanged, initialTab, initial
       {attachMode === "contact" && (
         <ContactSendModal onClose={() => setAttachMode(null)} onSend={sendContact} sending={sending} lead={conv} />
       )}
+      {attachMode === "payment_link" && (
+        <PaymentLinkModal
+          onClose={() => setAttachMode(null)}
+          sending={sending}
+          onSend={async ({ amount, purpose }) => {
+            try {
+              setSending(true);
+              await api.post("/whatsapp/send-payment-link", {
+                lead_id: conv.id, amount, purpose,
+                ...(replyTo?.id ? { reply_to_message_id: replyTo.id } : {}),
+              });
+              setReplyTo(null);
+              setAttachMode(null);
+              toast.success("Payment link sent");
+              loadMessages();
+              onChanged?.();
+            } catch (e) {
+              toast.error(errMsg(e, "Could not send the payment link"));
+            } finally {
+              setSending(false);
+            }
+          }}
+        />
+      )}
       {attachMode === "payment_qr" && (
         <PaymentQRModal
           onClose={() => setAttachMode(null)}
@@ -2618,6 +2643,60 @@ function ContactSendModal({ onClose, onSend, sending, lead }) {
 // Generates and previews a UPI Payment QR, then sends it as a WA image with
 // the bank details as caption. Spec: GST | Without GST tabs, dynamic amount,
 // account picker (only shown when admin has added > 1 account in the bucket).
+// Cashfree keeps 2.36%; the customer is charged enough that we receive at least the typed
+// amount, rounded up to the next rupee (backend does the same maths and is the source of truth).
+function cashfreeCharge(amount) {
+  const paise = Math.round(Number(amount) * 100);
+  if (!Number.isFinite(paise) || paise <= 0) return 0;
+  return Math.ceil((paise * 10000) / (9764 * 100));
+}
+
+function PaymentLinkModal({ onClose, onSend, sending }) {
+  const [amount, setAmount] = useState("");
+  const [purpose, setPurpose] = useState("");
+  const n = Number(amount);
+  const valid = Number.isFinite(n) && n > 0;
+  const charge = valid ? cashfreeCharge(n) : 0;
+  const receive = valid ? Math.round(charge * 0.9764 * 100) / 100 : 0;
+  const submit = () => {
+    if (!valid) { toast.error("Enter the amount you want to receive"); return; }
+    onSend({ amount: n, purpose: purpose.trim() || undefined });
+  };
+  return (
+    <div className="fixed inset-0 z-40 bg-black/40 flex items-center justify-center p-4" onClick={onClose}>
+      <form onClick={(e) => e.stopPropagation()} onSubmit={(e) => { e.preventDefault(); submit(); }} className="w-full max-w-md bg-white border border-gray-900 p-6 space-y-3" data-testid="payment-link-modal">
+        <div className="flex items-center justify-between">
+          <h3 className="font-chivo font-black text-xl">Send Payment link</h3>
+          <button type="button" onClick={onClose} className="text-gray-400 hover:text-gray-900"><X size={16} /></button>
+        </div>
+        <label className="block">
+          <div className="text-[10px] uppercase tracking-widest text-gray-500 font-bold mb-1">Amount we should receive (₹)</div>
+          <input autoFocus type="number" min="1" step="0.01" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)}
+            className="w-full border border-gray-300 px-3 py-2 text-lg font-bold" placeholder="e.g. 5000" data-testid="plink-amount" />
+        </label>
+        <label className="block">
+          <div className="text-[10px] uppercase tracking-widest text-gray-500 font-bold mb-1">For (optional)</div>
+          <input type="text" maxLength={200} value={purpose} onChange={(e) => setPurpose(e.target.value)}
+            className="w-full border border-gray-300 px-3 py-2 text-sm" placeholder="Order payment" data-testid="plink-purpose" />
+        </label>
+        {valid && (
+          <div className="border border-green-300 bg-green-50 px-3 py-2 text-sm" data-testid="plink-quote">
+            Customer pays <b>₹{charge.toLocaleString("en-IN")}</b>
+            <div className="text-xs text-gray-600 mt-0.5">Includes Cashfree's 2.36% (rounded up), so ≈ ₹{receive.toLocaleString("en-IN")} reaches us.</div>
+          </div>
+        )}
+        <div className="text-xs text-gray-500">The customer gets a "Pay ₹" button on WhatsApp (UPI, card or net banking).</div>
+        <div className="flex justify-end gap-2 pt-1">
+          <button type="button" onClick={onClose} className="px-4 py-2 border border-gray-300 text-sm">Cancel</button>
+          <button type="submit" disabled={sending || !valid} className="px-4 py-2 bg-[#15803D] text-white text-sm font-bold disabled:opacity-50" data-testid="plink-send">
+            {sending ? "Sending…" : valid ? `Send ₹${charge.toLocaleString("en-IN")} link` : "Send link"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 function PaymentQRModal({ onClose, onSend, sending, within24h }) {
   const [type, setType] = useState("gst");
   const [amount, setAmount] = useState("");

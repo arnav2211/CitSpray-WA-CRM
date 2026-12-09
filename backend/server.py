@@ -5754,6 +5754,108 @@ async def whatsapp_send_call_button(body: WASendCallButton, user: dict = Depends
     return strip_mongo(msg)
 
 
+# ---------------- Cashfree payment links ----------------
+# Owner rule 2026-12-09: Cashfree keeps 2.36% (2% + 18% GST). The customer is charged
+# enough that what lands with us is at least the amount the exec typed, rounded UP to the
+# next whole rupee: charge = ceil(amount / (1 - 0.0236)).  e.g. Rs 100 -> Rs 103.
+CASHFREE_FEE_BPS = 236  # 2.36% in basis points
+
+
+def _cashfree_charge_for(net_amount: float) -> int:
+    net_paise = int(round(float(net_amount) * 100))
+    # ceil(net_paise * 10000 / (10000 - 236) / 100) done in integers
+    num = net_paise * 10000
+    den = (10000 - CASHFREE_FEE_BPS) * 100
+    return -(-num // den)
+
+
+def _cashfree_cfg() -> Dict[str, str]:
+    app_id = (os.environ.get("CASHFREE_APP_ID") or "").strip()
+    secret = (os.environ.get("CASHFREE_SECRET_KEY") or "").strip()
+    env = (os.environ.get("CASHFREE_ENV") or "prod").strip().lower()
+    base = "https://sandbox.cashfree.com/pg" if env in ("sandbox", "test") else "https://api.cashfree.com/pg"
+    return {"app_id": app_id, "secret": secret, "base": base}
+
+
+class WASendPaymentLink(WAComposerBase):
+    amount: float = Field(..., gt=0, le=1000000)   # what we want to RECEIVE (Rs)
+    purpose: Optional[str] = None
+
+
+@api.get("/payment-link/quote")
+async def payment_link_quote(amount: float = Query(..., gt=0, le=1000000), user: dict = Depends(get_current_user)):
+    charge = _cashfree_charge_for(amount)
+    return {"amount": amount, "charge": charge, "fee_pct": CASHFREE_FEE_BPS / 100,
+            "you_receive": round(charge * (10000 - CASHFREE_FEE_BPS) / 10000, 2)}
+
+
+@api.post("/whatsapp/send-payment-link")
+async def whatsapp_send_payment_link(body: WASendPaymentLink, user: dict = Depends(get_current_user)):
+    """Create a Cashfree payment link (amount grossed up for Cashfree's 2.36%) and send it
+    to the customer on WhatsApp as a 'Pay Rs X' button."""
+    cfg = _cashfree_cfg()
+    if not cfg["app_id"] or not cfg["secret"]:
+        raise HTTPException(status_code=400, detail="Cashfree is not set up on the server")
+    ctx = await _assert_chat_permitted(user, body.lead_id)
+    lead = ctx["lead"]
+    company = normalize_company(lead.get("company"))
+    target_phone = ctx["target_phone"]
+    reply_ctx = await _resolve_reply_context(body.lead_id, body.reply_to_message_id)
+
+    charge = _cashfree_charge_for(body.amount)
+    purpose = (body.purpose or "").strip()[:200] or "Order payment"
+    digits = re.sub(r"\D", "", target_phone or "")
+    cf_phone = digits[-10:] if digits.startswith("91") and len(digits) == 12 else digits
+    link_id = f"lo_{uuid.uuid4().hex[:24]}"
+    cust_name = (lead.get("name") or lead.get("business_name") or "Customer").strip()[:100] or "Customer"
+    req = {
+        "link_id": link_id,
+        "link_amount": charge,
+        "link_currency": "INR",
+        "link_purpose": purpose,
+        "customer_details": {"customer_phone": cf_phone, "customer_name": cust_name},
+        "link_partial_payments": False,
+        "link_notify": {"send_sms": False, "send_email": False},
+        "link_auto_reminders": False,
+        "link_notes": {"lead_id": str(body.lead_id)[:200], "company": company or "", "net_amount": str(body.amount)},
+    }
+    headers = {"x-client-id": cfg["app_id"], "x-client-secret": cfg["secret"],
+               "x-api-version": "2023-08-01", "Content-Type": "application/json"}
+    try:
+        async with httpx.AsyncClient(timeout=25) as client:
+            r = await client.post(f"{cfg['base']}/links", json=req, headers=headers)
+        data = r.json() if r.content else {}
+    except Exception as e:
+        logger.warning(f"Cashfree link create failed: {e}")
+        raise HTTPException(status_code=502, detail="Could not reach Cashfree, try again")
+    if r.status_code >= 300 or not data.get("link_url"):
+        logger.warning(f"Cashfree link create error {r.status_code}: {str(data)[:500]}")
+        raise HTTPException(status_code=400, detail=f"Cashfree: {data.get('message') or 'could not create the link'}")
+    link_url = data["link_url"]
+
+    first = cust_name.split(" ")[0] if cust_name and cust_name != "Customer" else ""
+    text = (f"Hi{(' ' + first) if first else ''}, here is your secure payment link for *Rs {charge}*"
+            f" ({purpose}).\n\nYou can pay by UPI, card or net banking. Tap the button below to pay.")
+    api_result = await _wa_send_typed(target_phone, {"type": "interactive", "interactive": {
+        "type": "cta_url", "body": {"text": text},
+        "action": {"name": "cta_url", "parameters": {"display_text": f"Pay Rs {charge}"[:20], "url": link_url}}}},
+        reply_to_wamid=reply_ctx["wamid"], company=company)
+    pl = {"id": str(uuid.uuid4()), "link_id": link_id, "cf_link_id": data.get("cf_link_id"),
+          "lead_id": body.lead_id, "company": company, "net_amount": body.amount, "charge": charge,
+          "purpose": purpose, "link_url": link_url, "status": data.get("link_status") or "ACTIVE",
+          "created_by": user["id"], "created_at": iso(now_utc())}
+    await db.payment_links.insert_one(dict(pl))
+    extra = {"msg_type": "interactive", "payment_link": {"link_url": link_url, "charge": charge,
+             "net_amount": body.amount, "link_id": link_id}}
+    msg = await _record_sent_message(body.lead_id, user["id"], target_phone,
+                                     f"💳 [Payment link Rs {charge}] {purpose}\n{link_url}", api_result, extra, reply_ctx)
+    await log_activity(user["id"], "payment_link_sent", body.lead_id,
+                       {"charge": charge, "net_amount": body.amount, "link_id": link_id, "status": msg["status"]})
+    if msg["status"] == "failed":
+        raise HTTPException(status_code=400, detail=msg.get("error") or "WhatsApp send failed (the Cashfree link was created)")
+    return strip_mongo(msg)
+
+
 @api.post("/whatsapp/send-contact")
 async def whatsapp_send_contact(body: WASendContact, user: dict = Depends(get_current_user)):
     ctx = await _assert_chat_permitted(user, body.lead_id)
