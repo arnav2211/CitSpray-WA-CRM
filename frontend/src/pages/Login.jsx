@@ -63,7 +63,7 @@ export default function Login() {
       </div>
 
       {/* Right panel — form */}
-      <div className="flex-1 flex items-center justify-center p-6 md:p-12 bg-white">
+      <div className="flex-1 flex flex-col items-center justify-center p-6 md:p-12 bg-white">
         <form onSubmit={submit} autoComplete="off" className="w-full max-w-sm border border-gray-900 p-8 bg-white" data-testid="login-form">
           <div className="text-[10px] uppercase tracking-widest text-gray-500 font-bold">Secure Access</div>
           <h2 className="font-chivo font-black text-3xl mt-1 mb-6">Sign in</h2>
@@ -104,6 +104,13 @@ export default function Login() {
 
 
         </form>
+        {/* Business pages for the payment gateway's website review - deliberately tiny */}
+        <div className="mt-4 text-center text-[9px] text-gray-300 space-x-2" data-testid="biz-links">
+          <a href="/business/index.html" className="hover:text-gray-500">Products</a>
+          <a href="/business/contact.html" className="hover:text-gray-500">Contact Us</a>
+          <a href="/business/terms.html" className="hover:text-gray-500">Terms</a>
+          <a href="/business/refunds.html" className="hover:text-gray-500">Refunds &amp; Cancellations</a>
+        </div>
       </div>
     </div>
   );
