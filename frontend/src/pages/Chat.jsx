@@ -3530,6 +3530,7 @@ function renderContacts(m) {
 function NewChatModal({ onClose, onCreated, execs, isAdmin }) {
   const [phone, setPhone] = useState("");
   const [name, setName] = useState("");
+  const [aliases, setAliases] = useState("");
   const [requirement, setRequirement] = useState("");
   const [assignedTo, setAssignedTo] = useState("");
   const [busy, setBusy] = useState(false);
@@ -3541,7 +3542,7 @@ function NewChatModal({ onClose, onCreated, execs, isAdmin }) {
     setBusy(true);
     setConflict(null);
     try {
-      const payload = { phone, customer_name: name, requirement };
+      const payload = { phone, customer_name: name, requirement, aliases: aliases.split(",").map((x) => x.trim()).filter(Boolean) };
       if (isAdmin && assignedTo) payload.assigned_to = assignedTo;
       const { data } = await api.post("/inbox/start-chat", payload);
       toast.success("Chat ready");
@@ -3602,6 +3603,10 @@ function NewChatModal({ onClose, onCreated, execs, isAdmin }) {
           <Field label="Customer name">
             <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Optional"
               className="w-full border border-gray-300 px-3 py-2 text-sm" data-testid="new-chat-name-input" />
+          </Field>
+          <Field label="Alias (other names, comma-separated)">
+            <input value={aliases} onChange={(e) => setAliases(e.target.value)} placeholder="e.g. Ravi bhai, Ravi Traders"
+              className="w-full border border-gray-300 px-3 py-2 text-sm" data-testid="new-chat-aliases-input" />
           </Field>
           <Field label="Requirement / context">
             <input value={requirement} onChange={(e) => setRequirement(e.target.value)} placeholder="What are they enquiring about?"

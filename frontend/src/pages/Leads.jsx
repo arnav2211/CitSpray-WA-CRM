@@ -784,7 +784,7 @@ function Kanban_({ leads, onOpen, execMap, onToggleStar }) {
 }
 
 function NewLeadModal({ onClose, onCreated, execs, isAdmin }) {
-  const [f, setF] = useState({ customer_name: "", phone: "", requirement: "", city: "", state: "", area: "", source: "Manual", gst_no: "", enquiry_type: "", assigned_to: "" });
+  const [f, setF] = useState({ customer_name: "", aliases: "", phone: "", requirement: "", city: "", state: "", area: "", source: "Manual", gst_no: "", enquiry_type: "", assigned_to: "" });
   const [loading, setLoading] = useState(false);
   const [conflict, setConflict] = useState(null); // { existing_lead_id, owned_by_name, message }
   const [requesting, setRequesting] = useState(false);
@@ -794,7 +794,7 @@ function NewLeadModal({ onClose, onCreated, execs, isAdmin }) {
     setLoading(true);
     setConflict(null);
     try {
-      const payload = { ...f };
+      const payload = { ...f, aliases: (f.aliases || "").split(",").map((x) => x.trim()).filter(Boolean) };
       if (!payload.assigned_to) delete payload.assigned_to;
       const { data } = await api.post("/leads", payload);
       if (data?.duplicate || data?.existed) {
@@ -865,6 +865,7 @@ function NewLeadModal({ onClose, onCreated, execs, isAdmin }) {
         )}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <Field label="Customer name *"><input required value={f.customer_name} onChange={(e) => setF({ ...f, customer_name: e.target.value })} className="w-full border border-gray-300 px-3 py-2 text-sm" data-testid="new-lead-name-input" /></Field>
+          <Field label="Alias (other names, comma-separated)"><input value={f.aliases} onChange={(e) => setF({ ...f, aliases: e.target.value })} className="w-full border border-gray-300 px-3 py-2 text-sm" placeholder="e.g. Ravi bhai, Ravi Traders" data-testid="new-lead-aliases-input" /></Field>
           <Field label="Phone"><input value={f.phone} onChange={(e) => setF({ ...f, phone: e.target.value })} className="w-full border border-gray-300 px-3 py-2 text-sm font-mono" placeholder="8790934618 or +255123456789" data-testid="new-lead-phone-input" /></Field>
           <Field label="Requirement" full><input value={f.requirement} onChange={(e) => setF({ ...f, requirement: e.target.value })} className="w-full border border-gray-300 px-3 py-2 text-sm" data-testid="new-lead-requirement-input" /></Field>
           <Field label="Area"><input value={f.area} onChange={(e) => setF({ ...f, area: e.target.value })} className="w-full border border-gray-300 px-3 py-2 text-sm" data-testid="new-lead-area-input" /></Field>

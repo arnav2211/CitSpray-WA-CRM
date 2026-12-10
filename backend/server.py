@@ -581,6 +581,18 @@ class LeadCreate(BaseModel):
     gst_no: Optional[str] = None
     source_data: Dict[str, Any] = {}
     assigned_to: Optional[str] = None  # user id
+    aliases: Optional[List[str]] = None  # other names the customer goes by
+
+
+def _clean_aliases(v) -> List[str]:
+    if isinstance(v, str):
+        v = v.split(",")
+    out: List[str] = []
+    for a in (v or []):
+        a = str(a or "").strip()[:80]
+        if a and a.lower() not in [x.lower() for x in out]:
+            out.append(a)
+    return out[:20]
 
 class LeadUpdate(BaseModel):
     customer_name: Optional[str] = None
@@ -3078,6 +3090,7 @@ async def _create_lead_internal(data: dict, by_user_id: Optional[str] = None) ->
         "tags": _normalize_tags(data.get("tags")),
         "also_in": [],  # other company keys where this phone also exists (display-only)
         "customer_name": data.get("customer_name", "Unknown"),
+        "aliases": _clean_aliases(data.get("aliases")),
         "phone": data.get("phone"),
         "phones": data.get("phones") or [],
         "email": data.get("email"),
@@ -3680,6 +3693,8 @@ async def create_lead(body: LeadCreate, user: dict = Depends(get_current_user),
                         await _handle_repeat_enquiry(existing, {**data, "source": data.get("source") or "Manual"})
                     except Exception as e:
                         logger.warning(f"manual repeat-enquiry handling failed: {e}")
+                    if _clean_aliases(data.get("aliases")):
+                        await db.leads.update_one({"id": existing["id"]}, {"$addToSet": {"aliases": {"$each": _clean_aliases(data.get("aliases"))}}})
                     refreshed = await db.leads.find_one({"id": existing["id"]}, {"_id": 0})
                     return {**(refreshed or existing), "duplicate": True, "existed": True}
                 # Different executive owns the lead → block create
@@ -7224,6 +7239,7 @@ class StartChatInput(BaseModel):
     customer_name: Optional[str] = None
     requirement: Optional[str] = None
     assigned_to: Optional[str] = None  # admin can pre-assign, else current user
+    aliases: Optional[List[str]] = None
 
 class TransferRequestInput(BaseModel):
     lead_id: str
@@ -7777,6 +7793,9 @@ async def start_chat(body: StartChatInput, user: dict = Depends(get_current_user
     if existing:
         # Same exec or admin → return so caller can open it
         if user["role"] == "admin" or existing.get("assigned_to") == user["id"] or not existing.get("assigned_to"):
+            if _clean_aliases(body.aliases):
+                await db.leads.update_one({"id": existing["id"]}, {"$addToSet": {"aliases": {"$each": _clean_aliases(body.aliases)}}})
+                existing = await db.leads.find_one({"id": existing["id"]}, {"_id": 0}) or existing
             return existing
         owner = await db.users.find_one({"id": existing.get("assigned_to")}, {"_id": 0, "name": 1, "username": 1}) or {}
         raise HTTPException(
@@ -7797,6 +7816,7 @@ async def start_chat(body: StartChatInput, user: dict = Depends(get_current_user
         "customer_name": (body.customer_name or "").strip() or phone,
         "phone": phone,
         "requirement": body.requirement or "",
+        "aliases": _clean_aliases(body.aliases),
         "source": "Manual",
         "company": company,
         "dedup_hash": _lead_dedup_hash(body.customer_name or "manual", iso(now_utc()), suffix),
