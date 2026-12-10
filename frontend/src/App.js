@@ -36,6 +36,7 @@ import MyAttendance from "@/pages/MyAttendance";
 import Documents from "@/pages/Documents";
 import DailyVideos from "@/pages/DailyVideos";
 import DocApprovals from "@/pages/DocApprovals";
+import POS from "@/pages/POS";
 
 export default function App() {
   return (
@@ -67,6 +68,7 @@ export default function App() {
               <Route path="/promises" element={<ExecutiveOrAdminOnly><Promises /></ExecutiveOrAdminOnly>} />
               <Route path="/winback" element={<ExecutiveOrAdminOnly><WinBack /></ExecutiveOrAdminOnly>} />
               <Route path="/followups" element={<ExecutiveOrAdminOnly><Followups /></ExecutiveOrAdminOnly>} />
+              <Route path="/pos" element={<ExecutiveOrAdminOnly><POS /></ExecutiveOrAdminOnly>} />
               <Route path="/qa" element={<ExecutiveOrAdminOnly><InternalQA /></ExecutiveOrAdminOnly>} />
               <Route path="/transfer-requests" element={<ExecutiveOrAdminOnly><TransferRequests /></ExecutiveOrAdminOnly>} />
               <Route path="/users" element={<AdminOnly><UsersPage /></AdminOnly>} />

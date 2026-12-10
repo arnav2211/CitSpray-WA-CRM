@@ -31,7 +31,7 @@ import httpx
 from bs4 import BeautifulSoup
 import pandas as pd
 from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Depends, Query, UploadFile, File, Form, BackgroundTasks, WebSocket, WebSocketDisconnect, Header
-from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
+from fastapi.responses import JSONResponse, StreamingResponse, FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -5796,9 +5796,77 @@ def _cashfree_cfg() -> Dict[str, str]:
     return {"app_id": app_id, "secret": secret, "base": base, "mode": "sandbox" if sandbox else "production"}
 
 
-def _cashfree_headers(cfg: Dict[str, str]) -> Dict[str, str]:
+def _cashfree_headers(cfg: Dict[str, str], version: str = "2023-08-01") -> Dict[str, str]:
     return {"x-client-id": cfg["app_id"], "x-client-secret": cfg["secret"],
-            "x-api-version": "2023-08-01", "Content-Type": "application/json"}
+            "x-api-version": version, "Content-Type": "application/json"}
+
+
+def _public_base() -> str:
+    return (os.environ.get("PUBLIC_BASE_URL") or "https://crm.mangalamagro.in").rstrip("/")
+
+
+async def _cashfree_create_order(*, order_id: str, charge: int, purpose: str, phone: str,
+                                 cust_id: str, cust_name: str, tags: Dict[str, str]) -> Dict[str, Any]:
+    """Create a Cashfree order. We use API version 2022-01-01 because it hands back a
+    Cashfree-HOSTED checkout link (payment_link on api.cashfree.com) - that page works without
+    our own domain being whitelisted, unlike the JS SDK checkout on crm.mangalamagro.in."""
+    cfg = _cashfree_cfg()
+    if not cfg["app_id"] or not cfg["secret"]:
+        raise HTTPException(status_code=400, detail="Cashfree is not set up on the server")
+    digits = re.sub(r"\D", "", phone or "")
+    if digits.startswith("91") and len(digits) == 12:
+        digits = digits[-10:]
+    if len(digits) != 10:
+        digits = "9999999999"  # walk-in without a number; the customer can change it on the checkout
+    pay_url = f"{_public_base()}/api/pay/{order_id}"
+    req = {
+        "order_id": order_id,
+        "order_amount": charge,
+        "order_currency": "INR",
+        "customer_details": {"customer_id": re.sub(r"[^A-Za-z0-9_-]", "", cust_id)[:50] or "customer",
+                             "customer_phone": digits, "customer_name": (cust_name or "Customer")[:100]},
+        "order_meta": {"return_url": pay_url + "?done=1&cf={order_id}"},
+        "order_note": purpose,
+        "order_expiry_time": (now_utc() + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+        "order_tags": {k: str(v)[:200] for k, v in tags.items()},
+    }
+    try:
+        async with httpx.AsyncClient(timeout=25) as client:
+            r = await client.post(f"{cfg['base']}/orders", json=req, headers=_cashfree_headers(cfg, "2022-01-01"))
+        data = r.json() if r.content else {}
+    except Exception as e:
+        logger.warning(f"Cashfree order create failed: {e}")
+        raise HTTPException(status_code=502, detail="Could not reach Cashfree, try again")
+    if r.status_code >= 300 or not data.get("payment_link"):
+        logger.warning(f"Cashfree order create error {r.status_code}: {str(data)[:500]}")
+        raise HTTPException(status_code=400, detail=f"Cashfree: {data.get('message') or 'could not create the payment'}")
+    return {"cf_order_id": data.get("cf_order_id"), "hosted_link": data["payment_link"],
+            "mode": cfg["mode"], "pay_url": pay_url}
+
+
+async def _refresh_payment_link(pl: Dict[str, Any]) -> Dict[str, Any]:
+    """Ask Cashfree for the order's current status and store it (logs the 'paid' activity once)."""
+    if (pl.get("status") or "") in ("PAID", "TERMINATED", "EXPIRED"):
+        return pl
+    cfg = _cashfree_cfg()
+    status = pl.get("status") or "ACTIVE"
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            r = await client.get(f"{cfg['base']}/orders/{pl['order_id']}", headers=_cashfree_headers(cfg))
+        if r.status_code == 200:
+            status = (r.json().get("order_status") or status).upper()
+    except Exception as e:
+        logger.warning(f"Cashfree order status failed: {e}")
+    if status != (pl.get("status") or ""):
+        upd = {"status": status, "status_checked_at": iso(now_utc())}
+        if status == "PAID" and not pl.get("paid_at"):
+            upd["paid_at"] = iso(now_utc())
+            await log_activity(pl.get("created_by") or "system", "payment_link_paid", pl.get("lead_id"),
+                               {"order_id": pl["order_id"], "charge": pl.get("charge"), "net_amount": pl.get("net_amount"),
+                                "source": pl.get("source") or "whatsapp"})
+        await db.payment_links.update_one({"order_id": pl["order_id"]}, {"$set": upd})
+        pl = {**pl, **upd}
+    return pl
 
 
 class WASendPaymentLink(WAComposerBase):
@@ -5817,9 +5885,6 @@ async def payment_link_quote(amount: float = Query(..., gt=0, le=1000000), user:
 async def whatsapp_send_payment_link(body: WASendPaymentLink, user: dict = Depends(get_current_user)):
     """Create a Cashfree order (amount grossed up for Cashfree's fee) and send the customer a
     'Pay Rs X' WhatsApp button that opens our /api/pay/<order_id> page -> Cashfree checkout."""
-    cfg = _cashfree_cfg()
-    if not cfg["app_id"] or not cfg["secret"]:
-        raise HTTPException(status_code=400, detail="Cashfree is not set up on the server")
     ctx = await _assert_chat_permitted(user, body.lead_id)
     lead = ctx["lead"]
     company = normalize_company(lead.get("company"))
@@ -5828,33 +5893,12 @@ async def whatsapp_send_payment_link(body: WASendPaymentLink, user: dict = Depen
 
     charge = _cashfree_charge_for(body.amount)
     purpose = (body.purpose or "").strip()[:200] or "Order payment"
-    digits = re.sub(r"\D", "", target_phone or "")
-    cf_phone = digits[-10:] if digits.startswith("91") and len(digits) == 12 else digits
     order_id = f"lo{uuid.uuid4().hex[:22]}"
     cust_name = (lead.get("name") or lead.get("business_name") or "Customer").strip()[:100] or "Customer"
-    base = (os.environ.get("PUBLIC_BASE_URL") or "https://crm.mangalamagro.in").rstrip("/")
-    pay_url = f"{base}/api/pay/{order_id}"
-    req = {
-        "order_id": order_id,
-        "order_amount": charge,
-        "order_currency": "INR",
-        "customer_details": {"customer_id": re.sub(r"[^A-Za-z0-9_-]", "", str(body.lead_id))[:50] or "lead",
-                             "customer_phone": cf_phone, "customer_name": cust_name},
-        "order_meta": {"return_url": pay_url + "?done=1"},
-        "order_note": purpose,
-        "order_expiry_time": (now_utc() + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S+00:00"),
-        "order_tags": {"lead_id": str(body.lead_id)[:200], "net_amount": str(body.amount)},
-    }
-    try:
-        async with httpx.AsyncClient(timeout=25) as client:
-            r = await client.post(f"{cfg['base']}/orders", json=req, headers=_cashfree_headers(cfg))
-        data = r.json() if r.content else {}
-    except Exception as e:
-        logger.warning(f"Cashfree order create failed: {e}")
-        raise HTTPException(status_code=502, detail="Could not reach Cashfree, try again")
-    if r.status_code >= 300 or not data.get("payment_session_id"):
-        logger.warning(f"Cashfree order create error {r.status_code}: {str(data)[:500]}")
-        raise HTTPException(status_code=400, detail=f"Cashfree: {data.get('message') or 'could not create the payment'}")
+    cf = await _cashfree_create_order(order_id=order_id, charge=charge, purpose=purpose, phone=target_phone,
+                                      cust_id=str(body.lead_id), cust_name=cust_name,
+                                      tags={"lead_id": body.lead_id, "net_amount": body.amount, "source": "whatsapp"})
+    pay_url = cf["pay_url"]
 
     first = cust_name.split(" ")[0] if cust_name and cust_name != "Customer" else ""
     text = (f"Hi{(' ' + first) if first else ''}, here is your secure payment link for *Rs {charge}*"
@@ -5863,10 +5907,11 @@ async def whatsapp_send_payment_link(body: WASendPaymentLink, user: dict = Depen
         "type": "cta_url", "body": {"text": text},
         "action": {"name": "cta_url", "parameters": {"display_text": f"Pay Rs {charge}"[:20], "url": pay_url}}}},
         reply_to_wamid=reply_ctx["wamid"], company=company)
-    pl = {"id": str(uuid.uuid4()), "order_id": order_id, "cf_order_id": data.get("cf_order_id"),
-          "payment_session_id": data.get("payment_session_id"), "mode": cfg["mode"],
+    pl = {"id": str(uuid.uuid4()), "order_id": order_id, "cf_order_id": cf["cf_order_id"],
+          "hosted_link": cf["hosted_link"], "mode": cf["mode"], "source": "whatsapp",
           "lead_id": body.lead_id, "company": company, "net_amount": body.amount, "charge": charge,
           "purpose": purpose, "link_url": pay_url, "status": "ACTIVE",
+          "customer_name": cust_name, "customer_phone": target_phone,
           "created_by": user["id"], "created_at": iso(now_utc())}
     await db.payment_links.insert_one(dict(pl))
     extra = {"msg_type": "interactive", "payment_link": {"link_url": pay_url, "charge": charge,
@@ -5900,37 +5945,138 @@ async def public_pay_page(order_id: str, done: Optional[int] = None):
     pl = await db.payment_links.find_one({"order_id": order_id}, {"_id": 0})
     if not pl:
         return _pay_page("Payment", "<h1>Link not found</h1><p>Please ask us for a new payment link.</p>")
-    cfg = _cashfree_cfg()
+    pl = await _refresh_payment_link(pl)
     status = pl.get("status") or "ACTIVE"
-    try:
-        async with httpx.AsyncClient(timeout=20) as client:
-            r = await client.get(f"{cfg['base']}/orders/{order_id}", headers=_cashfree_headers(cfg))
-        if r.status_code == 200:
-            status = (r.json().get("order_status") or status).upper()
-    except Exception as e:
-        logger.warning(f"Cashfree order status failed: {e}")
-    if status != (pl.get("status") or ""):
-        upd = {"status": status, "status_checked_at": iso(now_utc())}
-        if status == "PAID" and not pl.get("paid_at"):
-            upd["paid_at"] = iso(now_utc())
-            await log_activity(pl.get("created_by") or "system", "payment_link_paid", pl.get("lead_id"),
-                               {"order_id": order_id, "charge": pl.get("charge"), "net_amount": pl.get("net_amount")})
-        await db.payment_links.update_one({"order_id": order_id}, {"$set": upd})
     amt = f"Rs {pl.get('charge')}"
     purpose = _html.escape(pl.get("purpose") or "")
     if status == "PAID":
-        return _pay_page("Paid", f"<h1>Payment received ✓</h1><div class='amt'>{amt}</div><p>Thank you! You can close this page and go back to WhatsApp.</p>")
+        return _pay_page("Paid", f"<h1>Payment received ✓</h1><div class='amt'>{amt}</div><p>Thank you! You can close this page now.</p>")
     if status in ("EXPIRED", "TERMINATED", "TERMINATION_REQUESTED"):
-        return _pay_page("Payment", "<h1>This link has expired</h1><p>Please ask us for a new payment link on WhatsApp.</p>")
+        return _pay_page("Payment", "<h1>This link has expired</h1><p>Please ask us for a new payment link.</p>")
+    link = pl.get("hosted_link") or ""
+    if not link:  # links made before we switched to Cashfree's hosted checkout
+        cfg = _cashfree_cfg()
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                r = await client.get(f"{cfg['base']}/orders/{order_id}", headers=_cashfree_headers(cfg, "2022-01-01"))
+            link = (r.json() or {}).get("payment_link") or "" if r.status_code == 200 else ""
+            if link:
+                await db.payment_links.update_one({"order_id": order_id}, {"$set": {"hosted_link": link}})
+        except Exception as e:
+            logger.warning(f"Cashfree hosted link fetch failed: {e}")
+    if link and not done:
+        return RedirectResponse(link, status_code=302, headers={"Cache-Control": "no-store"})
     note = "<p style='color:#b45309'>The payment did not go through. You can try again.</p>" if done else ""
-    sid = json.dumps(pl.get("payment_session_id") or "")
-    mode = json.dumps(pl.get("mode") or cfg["mode"])
-    script = f"""<script src="https://sdk.cashfree.com/js/v3/cashfree.js"></script><script>
-function pay(){{try{{Cashfree({{mode:{mode}}}).checkout({{paymentSessionId:{sid},redirectTarget:"_self"}});}}catch(e){{alert("Could not open the payment page, please try again.");}}}}
-{"" if done else "window.addEventListener('load',function(){setTimeout(pay,400);});"}
-</script>"""
+    if not link:
+        return _pay_page("Payment", "<h1>Payment page unavailable</h1><p>Please ask us for a new payment link.</p>")
+    href = _html.escape(link, quote=True)
     return _pay_page("Pay " + amt, f"<h1>Secure payment</h1><p>{purpose}</p><div class='amt'>{amt}</div>{note}"
-                     f"<button onclick='pay()'>Pay {amt}</button><p style='font-size:12px;margin-top:14px'>UPI · Cards · Net banking — powered by Cashfree</p>", script)
+                     f"<a href=\"{href}\"><button>Pay {amt}</button></a><p style='font-size:12px;margin-top:14px'>UPI · Cards · Net banking — powered by Cashfree</p>")
+
+
+@api.get("/pay/{order_id}/qr.png")
+async def public_pay_qr(order_id: str):
+    """QR of our short pay URL, shown on the office screen for walk-in customers (POS)."""
+    if not re.fullmatch(r"lo[0-9a-f]{22}", order_id or ""):
+        raise HTTPException(status_code=404, detail="Not found")
+    import qrcode
+    img = qrcode.make(f"{_public_base()}/api/pay/{order_id}", box_size=10, border=2)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return Response(content=buf.getvalue(), media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
+
+
+# ---- POS: walk-in customers at the office ----
+class POSPaymentCreate(BaseModel):
+    amount: float = Field(..., gt=0, le=1000000)   # what we want to RECEIVE (Rs)
+    purpose: Optional[str] = None
+    customer_name: Optional[str] = None
+    customer_phone: Optional[str] = None
+
+
+def _pos_public(pl: Dict[str, Any]) -> Dict[str, Any]:
+    keep = ("order_id", "net_amount", "charge", "purpose", "status", "link_url", "hosted_link", "paid_at",
+            "customer_name", "customer_phone", "created_by", "created_by_name", "created_at", "source", "lead_id")
+    out = {k: pl.get(k) for k in keep}
+    out["qr_url"] = f"/api/pay/{pl['order_id']}/qr.png"
+    return out
+
+
+@api.post("/pos/payments")
+async def pos_create_payment(body: POSPaymentCreate, user: dict = Depends(get_current_user),
+                             x_company: Optional[str] = Header(None, alias="X-Company")):
+    """Walk-in customer: create a Cashfree payment (fee added, same maths as WhatsApp links) and
+    return the link + a QR to show on screen. Status is polled via GET /pos/payments/{order_id}."""
+    company = _resolve_company(user, x_company)
+    charge = _cashfree_charge_for(body.amount)
+    purpose = (body.purpose or "").strip()[:200] or "Payment at office"
+    name = (body.customer_name or "").strip()[:100]
+    phone = (body.customer_phone or "").strip()[:20]
+    order_id = f"lo{uuid.uuid4().hex[:22]}"
+    cf = await _cashfree_create_order(order_id=order_id, charge=charge, purpose=purpose, phone=phone,
+                                      cust_id=f"pos{user['id']}", cust_name=name or "Walk-in customer",
+                                      tags={"net_amount": body.amount, "source": "pos", "by": user.get("name") or user["id"]})
+    pl = {"id": str(uuid.uuid4()), "order_id": order_id, "cf_order_id": cf["cf_order_id"],
+          "hosted_link": cf["hosted_link"], "mode": cf["mode"], "source": "pos",
+          "lead_id": None, "company": company, "net_amount": body.amount, "charge": charge,
+          "purpose": purpose, "link_url": cf["pay_url"], "status": "ACTIVE",
+          "customer_name": name, "customer_phone": phone,
+          "created_by": user["id"], "created_by_name": user.get("name") or "", "created_at": iso(now_utc())}
+    await db.payment_links.insert_one(dict(pl))
+    await log_activity(user["id"], "pos_payment_created", None, {"order_id": order_id, "charge": charge, "net_amount": body.amount})
+    return _pos_public(pl)
+
+
+@api.get("/pos/payments")
+async def pos_list_payments(days: int = Query(7, ge=1, le=90), user: dict = Depends(get_current_user),
+                            x_company: Optional[str] = Header(None, alias="X-Company")):
+    """Recent office (POS) payments + WhatsApp payment links. Execs see their own; admins see all."""
+    company = _resolve_company(user, x_company)
+    q: Dict[str, Any] = {"company": company, "created_at": {"$gte": iso(now_utc() - timedelta(days=days))}}
+    if user.get("role") != "admin":
+        q["created_by"] = user["id"]
+    rows = await db.payment_links.find(q, {"_id": 0}).sort("created_at", -1).to_list(300)
+    # refresh the ones still open from the last day so the list shows fresh status
+    cutoff = iso(now_utc() - timedelta(days=1))
+    out = []
+    for pl in rows:
+        if (pl.get("status") or "ACTIVE") == "ACTIVE" and (pl.get("created_at") or "") >= cutoff:
+            pl = await _refresh_payment_link(pl)
+        out.append(_pos_public(pl))
+    return {"items": out}
+
+
+@api.get("/pos/payments/{order_id}")
+async def pos_get_payment(order_id: str, user: dict = Depends(get_current_user)):
+    pl = await db.payment_links.find_one({"order_id": order_id}, {"_id": 0})
+    if not pl or (user.get("role") != "admin" and pl.get("created_by") != user["id"]):
+        raise HTTPException(status_code=404, detail="Payment not found")
+    return _pos_public(await _refresh_payment_link(pl))
+
+
+@api.post("/pos/payments/{order_id}/cancel")
+async def pos_cancel_payment(order_id: str, user: dict = Depends(get_current_user)):
+    pl = await db.payment_links.find_one({"order_id": order_id}, {"_id": 0})
+    if not pl or (user.get("role") != "admin" and pl.get("created_by") != user["id"]):
+        raise HTTPException(status_code=404, detail="Payment not found")
+    pl = await _refresh_payment_link(pl)
+    if pl.get("status") == "PAID":
+        raise HTTPException(status_code=400, detail="Already paid, cannot cancel")
+    cfg = _cashfree_cfg()
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            r = await client.patch(f"{cfg['base']}/orders/{order_id}", json={"order_status": "TERMINATED"},
+                                   headers=_cashfree_headers(cfg))
+        if r.status_code >= 300:
+            raise HTTPException(status_code=400, detail=f"Cashfree: {(r.json() or {}).get('message') or 'could not cancel'}")
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.warning(f"Cashfree cancel failed: {e}")
+        raise HTTPException(status_code=502, detail="Could not reach Cashfree, try again")
+    await db.payment_links.update_one({"order_id": order_id}, {"$set": {"status": "TERMINATED", "cancelled_by": user["id"],
+                                                                       "cancelled_at": iso(now_utc())}})
+    return {"ok": True}
 
 
 @api.post("/whatsapp/send-contact")
