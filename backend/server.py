@@ -7314,6 +7314,7 @@ async def list_conversations(
     lead_type: Optional[str] = None,  # e.g. "im_buylead" = IndiaMART buy leads only
     source: Optional[str] = None,     # lead source, e.g. "Justdial", "India Outreach"
     intl: Optional[str] = None,       # International WhatsApp inbox: all|scraper|manual; "exclude" = main inbox
+    country: Optional[str] = None,    # International inbox: show one country only
     x_company: Optional[str] = Header(None, alias="X-Company"),
 ):
     """Returns a list of leads optimized for the chat inbox: each row carries last_msg preview,
@@ -7347,6 +7348,8 @@ async def list_conversations(
         query["$and"].append({"source": source.strip()})
     # International leads have their own WhatsApp inbox (International → WhatsApp);
     # the main inbox leaves them out.
+    if (country or "").strip():
+        query["$and"].append({"country": country.strip()})
     if (intl or "").strip().lower() == "exclude":
         query["$and"].append({"international": {"$ne": True}})
     else:
@@ -9932,7 +9935,11 @@ def _oms_build_lines(order: dict) -> dict:
             "rate": per_unit_ex,
             "amount": round(per_unit_ex * qty, 2),
             "gst_rate": OMS_GST_RATE,
-            "description": f"SKU {li.get('sku')}" if li.get("sku") else "",
+            "description": " · ".join(filter(None, [
+                f"SKU {li.get('sku')}" if li.get("sku") else "",
+                # line item properties (e.g. the gift message typed on the product page)
+                "; ".join(f"{p.get('name')}: {p.get('value')}" for p in (li.get("properties") or []) if p.get("value")),
+            ])),
         })
     shipping_incl = 0.0
     for sl in (order.get("shipping_lines") or []):
@@ -10019,6 +10026,20 @@ async def _oms_customer_and_address(order: dict, token: str, lead: dict) -> tupl
     return cust, ship_id, bill_id
 
 
+def _oms_gift_remark(order: dict) -> str:
+    """' · Gift message: ...' from the product-page field and/or the cart note, so the
+    dispatch desk sees it on the OMS order and writes the card."""
+    msgs = []
+    for li in (order.get("line_items") or []):
+        for p in (li.get("properties") or []):
+            if (p.get("name") or "").strip().lower() == "gift message" and (p.get("value") or "").strip():
+                msgs.append(p["value"].strip())
+    note = (order.get("note") or "").strip()
+    if note and note not in msgs:
+        msgs.append(note)
+    return (" · Gift message: " + " | ".join(msgs)) if msgs else ""
+
+
 async def _oms_push_order(lead: dict, order: dict, paid: bool) -> dict:
     """Create the order in OMS under the Website executive. Idempotent per lead."""
     if lead.get("oms_order_id"):
@@ -10044,7 +10065,8 @@ async def _oms_push_order(lead: dict, order: dict, paid: bool) -> dict:
         "additional_charges": lines["additional_charges"],
         "discount": lines["discount"],
         "discount_label": lines["discount_label"],
-        "remark": f"Auto-synced from citspray.com {order_no} · {paid_note} · Customer paid INR {lines['total_incl']:.2f}",
+        "remark": f"Auto-synced from citspray.com {order_no} · {paid_note} · Customer paid INR {lines['total_incl']:.2f}"
+                  + _oms_gift_remark(order),
         "payment_status": "full" if paid else "unpaid",
         "amount_paid": lines["total_incl"] if paid else 0,
         "mode_of_payment": "Online" if paid else "COD",
@@ -10262,6 +10284,66 @@ async def _cod_resolve(lead: dict, action: str, by_user_id: Optional[str] = None
     return result
 
 
+EXPORT_CATALOGUE_URL = "https://crm.mangalamagro.in/api/media/4f8302c1279149f7b90ab19beee6cf56.pdf"
+EXPORT_CATALOGUE_FILENAME = "CitSpray_Catalogo.pdf"
+_EXPORT_CATALOGUE_TAPS = ("envien el catalogo", "send the catalogue", "send catalogue", "send the catalog")
+
+
+EXPORT_FOLLOWUP_ES = ("Para enviarle precios, ¿nos puede indicar qué aceites esenciales o fragancias necesita, la cantidad "
+                      "aproximada de cada uno y la ciudad de entrega? Con esa información le enviamos la cotización en dólares "
+                      "en menos de 24 horas. ¡Gracias! Arnav (CitSpray)")
+EXPORT_FOLLOWUP_EN = ("To send you prices, could you tell us which essential oils or fragrances you need, the approximate quantity "
+                      "of each and the delivery city? We will send the quote in US dollars within 24 hours. Thank you! Arnav (CitSpray)")
+
+
+INDIA_FOLLOWUP_EN = ("To share prices, could you tell us which fragrances or oils you need, the approximate quantity of each "
+                     "and your delivery city? Rates change with each crop and lot, so we quote per order, in INR plus GST. Thank you! Team CitSpray")
+
+
+async def _send_export_catalogue_followup(lead: dict, to_phone: str, spanish: bool = True) -> None:
+    """Text that follows the catalogue PDF: ask which oils, how much and where, so we can quote. Once per lead."""
+    try:
+        claimed = await db.leads.find_one_and_update(
+            {"id": lead["id"], "export_catalogue_followup_at": {"$exists": False}},
+            {"$set": {"export_catalogue_followup_at": iso(now_utc())}})
+        if not claimed:
+            return
+        await asyncio.sleep(3)
+        body = EXPORT_FOLLOWUP_ES if spanish else EXPORT_FOLLOWUP_EN
+        if not spanish and lead.get("source") == "India Outreach":
+            body = INDIA_FOLLOWUP_EN  # domestic buyers: INR + GST, not US dollars
+        api_result = await wa_send_text(to_phone=to_phone, body=body, company=lead.get("company"))
+        await _record_sent_message(lead["id"], None, to_phone, body, api_result, {"auto": "export_catalogue_followup"},
+                                   {"local_id": None, "wamid": None, "preview": None})
+    except Exception as e:
+        logger.exception(f"export catalogue follow-up failed: {e}")
+
+
+async def _handle_export_catalogue_button(lead: dict, body_text: str, from_phone: Optional[str] = None) -> None:
+    """Export template quick reply ("Si, envien el catalogo"): send the catalogue PDF
+    straight back, once per lead, recorded in the chat like any other send."""
+    import unicodedata
+    t = unicodedata.normalize("NFKD", (body_text or "").lower()).encode("ascii", "ignore").decode()
+    if not any(k in t for k in _EXPORT_CATALOGUE_TAPS):
+        return
+    claimed = await db.leads.find_one_and_update(
+        {"id": lead["id"], "export_catalogue_sent_at": {"$exists": False}},
+        {"$set": {"export_catalogue_sent_at": iso(now_utc()), "starred": True}})
+    if not claimed:
+        return
+    fp = str(from_phone or "")
+    to_phone = lead.get("active_wa_phone") or (("+" + fp) if fp and not fp.startswith("+") else fp) or lead.get("phone")
+    spanish = "envien" in t
+    caption = "¡Gracias! Aquí está nuestro catálogo." if spanish else "Thank you! Here is our catalogue."
+    api_result = await wa_send_media(to_phone=to_phone, media_type="document", url=EXPORT_CATALOGUE_URL, caption=caption,
+                                     filename=EXPORT_CATALOGUE_FILENAME, company=lead.get("company"))
+    await _record_sent_message(lead["id"], None, to_phone, f"[document: {EXPORT_CATALOGUE_FILENAME}] {caption}", api_result,
+                               {"media_type": "document", "media_url": EXPORT_CATALOGUE_URL,
+                                "filename": EXPORT_CATALOGUE_FILENAME, "auto": "export_catalogue_button"},
+                               {"local_id": None, "wamid": None, "preview": None})
+    asyncio.create_task(_send_export_catalogue_followup(lead, to_phone, spanish))
+
+
 async def _handle_cod_button_reply(lead: dict, body_text: str, from_phone: Optional[str] = None) -> None:
     """Customer tapped Confirm/Cancel on the cod_verification template -> resolve it and
     tell the customer straight away that the order is confirmed / cancelled."""
@@ -10373,7 +10455,7 @@ async def _shopify_handle_order_created(order: dict) -> dict:
         # Shopify order id travels with the snapshot so a COD order confirmed later
         # still reaches OMS with shopify_order_id (needed to fulfil on dispatch).
         "id": order.get("id"),
-        "name": order_no, "order_number": order.get("order_number"),
+        "name": order_no, "order_number": order.get("order_number"), "note": order.get("note"),
         "total_price": total, "gateway": data["source_data"]["gateway"],
         "line_items": order.get("line_items") or [], "shipping_lines": order.get("shipping_lines") or [],
         "shipping_address": order.get("shipping_address") or {}, "billing_address": order.get("billing_address") or {},
@@ -12346,6 +12428,11 @@ async def _handle_wa_webhook(request: Request, company: str):
                             await _handle_cod_button_reply(lead, body_text, from_phone)
                         except Exception as _e:
                             logger.exception(f"COD button handling failed: {_e}")
+                        # Export template "Si, envien el catalogo" tap -> catalogue PDF goes out at once.
+                        try:
+                            await _handle_export_catalogue_button(lead, body_text, from_phone)
+                        except Exception as _e:
+                            logger.exception(f"Export catalogue button failed: {_e}")
 
                     # ---- Attendance-aware urgent reassign ----
                     # Customer messaged, but the assigned exec is on leave / never
@@ -12390,7 +12477,10 @@ async def _handle_wa_webhook(request: Request, company: str):
                         k in (body_text or "").lower() for k in ("confirm order", "cancel order"))
                     # A template quick-reply tap (e.g. COD "Confirm Order") is not an
                     # enquiry — never answer it with the welcome/catalogue sequence.
-                    if not _order_btn and not lead.get("auto_reply_sequence_triggered"):
+                    # International / export conversations (International WhatsApp inbox,
+                    # any non-Indian number) never get the domestic English welcome.
+                    _intl_conv = bool(lead.get("international")) or (lead.get("phone") or "").startswith("+")
+                    if not _order_btn and not lead.get("auto_reply_sequence_triggered") and not _intl_conv:
                         # Only consume the first-time token when the sequence is actually live.
                         # This prevents permanently locking leads whose first reply predated
                         # the feature being set up — if disabled, the next inbound message

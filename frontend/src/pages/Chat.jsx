@@ -114,6 +114,8 @@ export default function Chat({ international = false }) {
   }, [international]);
   const [filterStatus, setFilterStatus] = useState("");
   const [filterAssignee, setFilterAssignee] = useState(params.get("agent") || "");
+  const [filterCountry, setFilterCountry] = useState("");
+  const [intlCountries, setIntlCountries] = useState([]);
   const [execs, setExecs] = useState([]);
   const [showNewChat, setShowNewChat] = useState(false);
 
@@ -188,6 +190,7 @@ export default function Chat({ international = false }) {
           only_replied: filterReplied || undefined,
           status: filterStatus || undefined,
           assigned_to: filterAssignee || undefined,
+          country: (international && filterCountry) || undefined,
           starred: filterStarred ? true : undefined,
           ...chatSourceParams(filterSource),
           intl: international ? "all" : "exclude",
@@ -222,7 +225,7 @@ export default function Chat({ international = false }) {
     } finally {
       setLoadingMore(false);
     }
-  }, [search, filterUnreplied, filterReplied, filterStatus, filterAssignee, filterStarred, filterSource, page, loadingMore, hasMore]);
+  }, [search, filterUnreplied, filterReplied, filterStatus, filterAssignee, filterCountry, filterStarred, filterSource, page, loadingMore, hasMore]);
 
   // Refresh-only fetch — re-pulls page 0 for live unread updates without
   // disrupting any further pages the user has scrolled into.
@@ -235,6 +238,7 @@ export default function Chat({ international = false }) {
           only_replied: filterReplied || undefined,
           status: filterStatus || undefined,
           assigned_to: filterAssignee || undefined,
+          country: (international && filterCountry) || undefined,
           starred: filterStarred ? true : undefined,
           ...chatSourceParams(filterSource),
           intl: international ? "all" : "exclude",
@@ -256,7 +260,7 @@ export default function Chat({ international = false }) {
         return merged;
       });
     } catch (_) { /* silent */ }
-  }, [search, filterUnreplied, filterReplied, filterStatus, filterAssignee, filterStarred, filterSource]);
+  }, [search, filterUnreplied, filterReplied, filterStatus, filterAssignee, filterCountry, filterStarred, filterSource]);
 
   // Run global message search (debounced 250ms via the effect re-trigger)
   const runMessageSearch = useCallback(async (term) => {
@@ -293,7 +297,7 @@ export default function Chat({ international = false }) {
     setPage(0);
     fetchConvs({ reset: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [search, filterUnreplied, filterReplied, filterStatus, filterAssignee, filterStarred, filterSource]);
+  }, [search, filterUnreplied, filterReplied, filterStatus, filterAssignee, filterCountry, filterStarred, filterSource]);
 
   // Live polling — refresh ONLY page 0 (keeps further pages stable while user scrolls)
   useEffect(() => {
@@ -389,7 +393,7 @@ export default function Chat({ international = false }) {
   const [intlMembers, setIntlMembers] = useState([]);
   useEffect(() => {
     if (!international) return;
-    api.get("/international/team").then(({ data }) => setIntlMembers(data?.members || [])).catch(() => {});
+    api.get("/international/team").then(({ data }) => { setIntlMembers(data?.members || []); setIntlCountries(data?.countries || []); }).catch(() => {});
   }, [international]);
 
   const totalUnread = convs.reduce((s, c) => s + (c.unread || 0), 0);
@@ -485,6 +489,12 @@ export default function Chat({ international = false }) {
               <select value={filterAssignee} onChange={(e) => setFilterAssignee(e.target.value)} className="border border-gray-300 px-2 py-1 text-xs" data-testid="filter-agent">
                 <option value="">All agents</option>
                 {execs.map(e => <option key={e.id} value={e.id}>{e.name}</option>)}
+              </select>
+            )}
+            {international && (
+              <select value={filterCountry} onChange={(e) => setFilterCountry(e.target.value)} className="border border-gray-300 px-2 py-1 text-xs" data-testid="filter-country">
+                <option value="">All countries</option>
+                {intlCountries.map(c => <option key={c} value={c}>{c}</option>)}
               </select>
             )}
           </div>
