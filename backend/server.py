@@ -18609,7 +18609,7 @@ async def my_active_wa_call(user: dict = Depends(get_current_user)):
     WhatsApp call, my live normal phone call (kind="phone") is returned instead."""
     since = iso(now_utc() - timedelta(hours=2))
     c = await db.wa_calls.find_one({"answered_by": user["id"], "status": {"$in": ["answering", "active", "dialing", "ringing_remote"]},
-                                    "created_at": {"$gte": since}}, {"_id": 0}, sort=[("created_at", -1)])
+                                    "ended_at": {"$exists": False}, "created_at": {"$gte": since}}, {"_id": 0}, sort=[("created_at", -1)])
     if not c:
         p = await db.live_phone_calls.find_one({"user_id": user["id"], "state": {"$in": ["ringing", "offhook"]},
                                                 "updated_at": {"$gte": iso(now_utc() - timedelta(hours=3))}},
@@ -18675,7 +18675,13 @@ async def accept_wa_call(call_id: str, body: WaCallAnswerInput, user: dict = Dep
         lead = await db.leads.find_one({"id": c["lead_id"]}, {"_id": 0})
         if lead:
             await _call_bump_lead(lead, log_id, "connected")
-    await db.wa_calls.update_one({"id": call_id}, {"$set": {"status": "active", "accepted_at": now, "call_log_id": log_id}})
+    # Only flip to "active" if the call is still being answered: the customer may have hung up while
+    # pre_accept/accept were in flight - the terminate webhook already marked it "ended", and
+    # overwriting that left a ghost "On a WhatsApp call" bar running for hours.
+    res = await db.wa_calls.update_one({"id": call_id, "status": "answering", "ended_at": {"$exists": False}},
+                                       {"$set": {"status": "active", "accepted_at": now, "call_log_id": log_id}})
+    if not res.modified_count:
+        await db.wa_calls.update_one({"id": call_id}, {"$set": {"accepted_at": now, "call_log_id": log_id}})
     # Stop ringing everywhere - everyone it rang AND the answerer's own other phones (the
     # System Admin / shared logins are signed in on several phones; the answering phone
     # already stopped, so the extra "clear" does nothing there)
