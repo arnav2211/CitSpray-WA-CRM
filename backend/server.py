@@ -7504,6 +7504,7 @@ async def list_conversations(
             query["$and"].append(_ic)
     if not include_all:
         query["has_whatsapp"] = True
+    _phone_search = False
     q_clean = q.strip() if q else None
     if q_clean:
         import re as _re
@@ -7514,7 +7515,17 @@ async def list_conversations(
             {"requirement": {"$regex": q_safe, "$options": "i"}},
         ]
         phone_pat = phone_match_pattern(q_clean)
-        if phone_pat:
+        _qd = re.sub(r"\D+", "", q_clean)
+        if len(_qd) >= 10 and len(_qd) <= 13 and len(_qd) >= len(q_clean.replace(" ", "")) - 3:
+            # A full phone number: find the lead even when no WhatsApp message ever went
+            # through (first send failed -> has_whatsapp never set), e.g. during a Meta outage.
+            # Exact $in on the stored forms keeps this an index lookup.
+            _d10 = _qd[-10:]
+            _forms = [_d10, "+91" + _d10, "91" + _d10, "0" + _d10, "+" + _qd, _qd]
+            query.pop("has_whatsapp", None)
+            _phone_search = True
+            ors = [{"phone": {"$in": _forms}}, {"phones": {"$in": _forms}}]
+        elif phone_pat:
             ors.append({"phone": {"$regex": phone_pat}})
             ors.append({"phones": {"$regex": phone_pat}})
         else:
@@ -7681,7 +7692,7 @@ async def list_conversations(
             continue
         # Only show WhatsApp-active leads (has_whatsapp=true OR at least one message exchanged)
         is_wa_active = bool(ld.get("has_whatsapp")) or bool(last)
-        if not include_all and not is_wa_active:
+        if not include_all and not _phone_search and not is_wa_active:
             continue
         out.append({
             **{k: ld.get(k) for k in [
