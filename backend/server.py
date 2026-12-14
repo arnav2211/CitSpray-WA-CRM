@@ -5770,14 +5770,15 @@ async def whatsapp_send_call_button(body: WASendCallButton, user: dict = Depends
 
 
 # ---------------- Cashfree payment links ----------------
-# Fee rule (checked 2026-12-09 against our own Cashfree settlements, not assumed): Cashfree keeps
-# 1.95% + 18% GST = 2.301% on UPI, cards and net banking. The customer is charged enough that
-# what lands with us is at least the amount the exec typed, rounded UP to the next rupee:
-#   charge = ceil(amount / (1 - 0.02301))   e.g. Rs 100 -> Rs 103, Rs 1000 -> Rs 1024.
-# (RuPay credit card via UPI costs 2.54%; on those rare payments we can be a few rupees short.)
+# Fee rule (re-checked 2026-12-14 against our Cashfree settlement recon): Cashfree keeps
+# 1.95% + 18% GST = 2.301% on normal UPI / cards / net banking, but 2.15% + 18% GST = 2.537%
+# on RuPay credit card via UPI (our 9-Dec payment link: Rs 1269 paid, Rs 27.28 + Rs 4.91 GST cut).
+# We gross up for 2.6% = the costliest method seen + a small buffer, rounded UP to the next rupee,
+# so what lands with us is never less than the amount the exec typed:
+#   charge = ceil(amount / (1 - 0.026))   e.g. Rs 100 -> Rs 103, Rs 1000 -> Rs 1027.
 # Cashfree's Payment Links API is not enabled on our account, so we create a Cashfree ORDER
 # (Orders API works) and send our own short page /api/pay/<id> that opens Cashfree checkout.
-CASHFREE_FEE_PPM = 23010  # 2.301% in parts per million
+CASHFREE_FEE_PPM = 26000  # 2.6% (fee + GST + buffer) in parts per million
 
 
 def _cashfree_charge_for(net_amount: float) -> int:

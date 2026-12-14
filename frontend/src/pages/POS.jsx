@@ -5,7 +5,7 @@ import { CheckCircle, Copy, ArrowSquareOut, X, QrCode, CreditCard, ArrowClockwis
 
 // Office counter (POS) for walk-in customers.
 //  - "Cashfree" tab: customer pays by UPI / card / net banking; the screen turns green by itself when paid.
-//    Cashfree's fee (1.95% + GST) is added on top, exactly like WhatsApp payment links.
+//    Cashfree's charges + GST (2.6% incl. a small buffer) are added on top, exactly like WhatsApp payment links.
 //  - "Bank UPI QR" tab: our own UPI QR straight into the bank account, no fee, but nobody confirms it
 //    automatically: check the bank SMS / statement before handing over goods.
 const BACKEND = API.replace(/\/api$/, "");
@@ -13,7 +13,7 @@ const BACKEND = API.replace(/\/api$/, "");
 function cashfreeCharge(amount) {
   const paise = Math.round(Number(amount) * 100);
   if (!Number.isFinite(paise) || paise <= 0) return 0;
-  return Math.ceil((paise * 1000000) / (976990 * 100));
+  return Math.ceil((paise * 1000000) / (974000 * 100));
 }
 
 const inr = (n) => `₹${Number(n || 0).toLocaleString("en-IN")}`;
@@ -154,7 +154,7 @@ function CashfreeCounter({ onChanged }) {
       {valid && (
         <div className="border border-green-300 bg-green-50 px-3 py-2 text-sm">
           Customer pays <b>{inr(charge)}</b>
-          <div className="text-xs text-gray-600 mt-0.5">Includes Cashfree's fee of 1.95% + GST (rounded up), so the full {inr(n)} reaches us.</div>
+          <div className="text-xs text-gray-600 mt-0.5">Includes Cashfree's charges + GST (2.6%, rounded up), so the full {inr(n)} reaches us.</div>
         </div>
       )}
       <button type="submit" disabled={busy || !valid} className="w-full py-3 bg-[#15803D] text-white font-bold disabled:opacity-50" data-testid="pos-create">
