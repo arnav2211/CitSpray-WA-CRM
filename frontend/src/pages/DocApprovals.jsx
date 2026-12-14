@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { Eye, CheckCircle, XCircle, Phone, ChatCircleText, Warning, Files, ArrowClockwise } from "@phosphor-icons/react";
 import { api, errMsg } from "@/lib/api";
 import { toast } from "sonner";
-import { openDoc } from "@/lib/docs";
+import { openDoc, monthLabel } from "@/lib/docs";
 
 /* Admin: documents (COA / GCMS / TDS …) an executive picked in /chat wait here.
    Look at the customer's chat and calls, preview each document, then approve (sent on WhatsApp
@@ -64,11 +64,12 @@ function Detail({ id, onDone }) {
 
       <div className="border border-gray-200 p-3">
         <div className="text-[10px] uppercase tracking-widest font-bold text-gray-500 mb-2">Documents to send</div>
+        {r.coa_month && <div className="text-xs font-bold text-[#B36200] bg-amber-50 border border-[#B36200]/30 px-2 py-1 mb-2">COAs dated {monthLabel(r.coa_month)} (customer's old order)</div>}
         {r.docs.map((doc) => (
           <label key={doc.id} className="flex items-center gap-2 py-1 text-sm">
             {pending && <input type="checkbox" checked={ids.includes(doc.id)} onChange={() => setIds(ids.includes(doc.id) ? ids.filter((x) => x !== doc.id) : [...ids, doc.id])} />}
             <span className="flex-1">{doc.title}</span>
-            <button type="button" onClick={() => openDoc(doc.id).catch((e) => toast.error(errMsg(e, "Could not open")))}
+            <button type="button" onClick={() => openDoc(doc.id, { month: doc.source === "coa" ? (r.coa_month || "") : "" }).catch((e) => toast.error(errMsg(e, "Could not open")))}
               className="text-xs font-bold text-[#002FA7] flex items-center gap-1 border border-[#002FA7]/30 px-2 py-1 hover:bg-blue-50"><Eye size={14} /> Preview</button>
           </label>
         ))}

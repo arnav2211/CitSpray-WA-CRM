@@ -3,7 +3,7 @@ import { X, MagnifyingGlass, Eye, PaperPlaneRight, CaretRight, CaretDown, LockSi
 import { useAuth } from "@/context/AuthContext";
 import { toast } from "sonner";
 import { api, errMsg } from "@/lib/api";
-import { openDoc, KIND_COLORS } from "@/lib/docs";
+import { openDoc, KIND_COLORS, thisMonth, monthLabel } from "@/lib/docs";
 
 /* /chat → attach → Product documents: search an oil, tick its COA / GCMS / TDS …
    Admin: sent straight away. Executive: goes to the admin for approval and is sent when approved. */
@@ -16,6 +16,7 @@ export default function DocPicker({ leadId, onClose, onSent }) {
   const [caption, setCaption] = useState("");
   const [kinds, setKinds] = useState({});
   const [sending, setSending] = useState(false);
+  const [coaMonth, setCoaMonth] = useState("");   // empty = current; 'YYYY-MM' = COA for an old order
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
   const [mine, setMine] = useState([]);
@@ -44,7 +45,7 @@ export default function DocPicker({ leadId, onClose, onSent }) {
   const send = async () => {
     setSending(true);
     try {
-      const { data } = await api.post("/docs/send", { lead_id: leadId, doc_ids: picked.map((p) => p.id), caption });
+      const { data } = await api.post("/docs/send", { lead_id: leadId, doc_ids: picked.map((p) => p.id), caption, coa_month: coaMonth || null });
       if (data.pending) toast.success("Sent to admin for approval - it goes to the customer once approved");
       else toast.success(`Sent ${data.sent.length} document${data.sent.length === 1 ? "" : "s"}${data.failed.length ? ` · ${data.failed.length} failed` : ""}`);
       onSent?.();
@@ -81,7 +82,7 @@ export default function DocPicker({ leadId, onClose, onSent }) {
                   <span className={`text-[9px] px-1.5 py-0.5 font-bold uppercase ${KIND_COLORS[d.kind] || KIND_COLORS.other}`}>{kinds[d.kind] || d.kind}</span>
                   <span className="flex-1 truncate">{d.title}</span>
                   {d.visibility === "admin" && <LockSimple size={12} className="text-gray-500" title="Admin only" />}
-                  <button type="button" onClick={(e) => { e.preventDefault(); openDoc(d.id).catch((er) => toast.error(errMsg(er, "Could not open"))); }} className="p-1 text-gray-500 hover:text-gray-900" title="View"><Eye size={14} /></button>
+                  <button type="button" onClick={(e) => { e.preventDefault(); openDoc(d.id, { month: d.source === "coa" ? coaMonth : "" }).catch((er) => toast.error(errMsg(er, "Could not open"))); }} className="p-1 text-gray-500 hover:text-gray-900" title="View"><Eye size={14} /></button>
                 </label>
               ))}
             </div>
@@ -105,6 +106,16 @@ export default function DocPicker({ leadId, onClose, onSent }) {
           </div>
         )}
         <div className="p-3 border-t border-gray-200 space-y-2">
+          {picked.some((p) => p.source === "coa" || p.kind === "coa") && (
+            <div className="flex flex-wrap items-center gap-2 text-xs" data-testid="doc-picker-coa-month">
+              <span className="font-bold text-gray-600">COA date:</span>
+              <input type="month" value={coaMonth} max={thisMonth()} onChange={(e) => setCoaMonth(e.target.value)}
+                className="border border-gray-300 px-2 py-1 text-xs outline-none focus:border-[#002FA7]" />
+              {coaMonth
+                ? <><span className="text-[#B36200] font-bold">dated {monthLabel(coaMonth)}</span><button type="button" onClick={() => setCoaMonth("")} className="underline text-gray-500">current</button></>
+                : <span className="text-gray-400">current month (pick one for an old order)</span>}
+            </div>
+          )}
           <input value={caption} onChange={(e) => setCaption(e.target.value)} placeholder="Message with the first document (optional)"
             className="w-full border border-gray-300 px-2 py-1.5 text-sm outline-none focus:border-[#002FA7]" />
           <button onClick={send} disabled={!picked.length || sending}

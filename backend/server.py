@@ -20301,11 +20301,49 @@ def _safe_name(s: str) -> str:
     return re.sub(r"\s+", " ", s)[:120] or "document"
 
 
-def _doc_download_name(doc: dict, product: Optional[dict]) -> str:
+def _coa_as_of(month: Optional[str]) -> Optional[datetime]:
+    """'YYYY-MM' picked by the user (COA for an old order) -> the 'today' to draw the COA as of.
+    The 15th, so the auto dates/batch show exactly that month (they switch on the 10th)."""
+    month = (month or "").strip()
+    if not month:
+        return None
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})", month)
+    if not m or not 1 <= int(m.group(2)) <= 12:
+        raise HTTPException(status_code=400, detail="COA month must look like 2026-03")
+    y, mo = int(m.group(1)), int(m.group(2))
+    now = _ist_now()
+    if (y, mo) > (now.year, now.month):
+        raise HTTPException(status_code=400, detail="COA month can't be in the future")
+    if y < now.year - 6:
+        raise HTTPException(status_code=400, detail="COA month is too old")
+    return datetime(y, mo, 15)
+
+
+def _coa_for_month(coa: dict, as_of: Optional[datetime]) -> dict:
+    """A COA re-dated to a picked month: Mfg = that month, Exp = + shelf life, and the auto batch
+    number of that month. Applies to 'locked' COAs too (their shelf life is kept)."""
+    if not as_of:
+        return coa or {}
+    c = {k: v for k, v in (coa or {}).items() if k not in ("mfg_text", "exp_text")}
+    if c.get("date_mode") == "locked":
+        shelf = int(c.get("shelf_life_months") or 0)
+        if not shelf and c.get("mfg_month") and c.get("exp_month"):
+            try:
+                y1, m1 = (int(x) for x in str(c["mfg_month"])[:7].split("-"))
+                y2, m2 = (int(x) for x in str(c["exp_month"])[:7].split("-"))
+                shelf = max(0, (y2 - y1) * 12 + (m2 - m1))
+            except Exception:
+                shelf = 0
+        c["shelf_life_months"] = shelf
+        c["date_mode"] = "auto"
+    return c
+
+
+def _doc_download_name(doc: dict, product: Optional[dict], as_of: Optional[datetime] = None) -> str:
     base = _safe_name(doc.get("title") or (product or {}).get("name") or "Document")
     if doc.get("source") == "coa":
         from coa_pdf import coa_dates
-        mfg, _ = coa_dates(doc.get("coa") or {}, _ist_now().replace(tzinfo=None))
+        mfg, _ = coa_dates(_coa_for_month(doc.get("coa") or {}, as_of), as_of or _ist_now().replace(tzinfo=None))
         return f"{base} - {mfg}.pdf" if mfg and mfg not in base else f"{base}.pdf"
     ext = Path(doc.get("filename") or "").suffix.lower() or ".pdf"
     return base if base.lower().endswith(ext) else base + ext
@@ -20319,11 +20357,11 @@ async def _coa_standard_note() -> str:
     return (st or {}).get("text") or COA_STANDARD_NOTE_DEFAULT
 
 
-async def _coa_resolved(coa: dict) -> dict:
+async def _coa_resolved(coa: dict, today: Optional[datetime] = None) -> dict:
     """A COA as it should print today: the standard note text, and the auto batch number
     (MG/CTS<MM><CODE>/<FY>, changes with the dates on the 10th)."""
     from coa_pdf import apply_auto_batch
-    coa = apply_auto_batch(coa or {})
+    coa = apply_auto_batch(coa or {}, today)
     if coa.get("note_mode") == "standard":
         return {**coa, "note": await _coa_standard_note()}
     return coa
@@ -20370,15 +20408,16 @@ async def docs_coa_batch_code(name: str = "", product_id: str = "", user: dict =
     return {"code": uuid.uuid4().hex[:4].upper()}
 
 
-async def _doc_bytes(doc: dict) -> tuple:
-    """(bytes, mime) of a document as it should look right now."""
+async def _doc_bytes(doc: dict, as_of: Optional[datetime] = None) -> tuple:
+    """(bytes, mime) of a document as it should look right now (or, for a COA, as of a picked month)."""
     if doc.get("source") == "coa":
         from coa_pdf import render_coa_pdf
         loop = asyncio.get_event_loop()
         comp = normalize_company(doc.get("company"))
-        coa = await _coa_resolved(doc.get("coa") or {})
+        when = as_of or _ist_now().replace(tzinfo=None)
+        coa = await _coa_resolved(_coa_for_month(doc.get("coa") or {}, as_of), when)
         pdf = await loop.run_in_executor(None, lambda: render_coa_pdf(
-            coa, comp, COMPANIES.get(comp, ""), _ist_now().replace(tzinfo=None)))
+            coa, comp, COMPANIES.get(comp, ""), when))
         return pdf, "application/pdf"
     path = PRODUCT_DOCS_DIR / (doc.get("file") or "")
     if not doc.get("file") or not path.exists():
@@ -20410,6 +20449,7 @@ class DocSendInput(BaseModel):
     lead_id: str
     doc_ids: List[str]
     caption: Optional[str] = None
+    coa_month: Optional[str] = None   # 'YYYY-MM': COAs dated to this month (customer's old order)
 
 
 class DocEditorsInput(BaseModel):
@@ -20675,26 +20715,28 @@ async def docs_delete(did: str, user: dict = Depends(get_docs_user)):
 
 
 @api.get("/docs/documents/{did}/file")
-async def docs_file(did: str, download: bool = False, user: dict = Depends(get_docs_user)):
+async def docs_file(did: str, download: bool = False, month: Optional[str] = None, user: dict = Depends(get_docs_user)):
     d = await db.doc_files.find_one({"id": did, "deleted": {"$ne": True}, **_doc_visible_q(user)}, {"_id": 0})
     if not d:
         raise HTTPException(status_code=404, detail="Not found")
     p = await db.doc_products.find_one({"id": d.get("product_id")}, {"_id": 0, "name": 1})
-    data, mime = await _doc_bytes(d)
-    name = _doc_download_name(d, p)
+    as_of = _coa_as_of(month)
+    data, mime = await _doc_bytes(d, as_of)
+    name = _doc_download_name(d, p, as_of)
     disp = "attachment" if download else "inline"
     return Response(content=data, media_type=mime,
                     headers={"Content-Disposition": f"{disp}; filename=\"{name.encode('ascii', 'ignore').decode() or 'document'}\""})
 
 
 @api.post("/docs/documents/{did}/link")
-async def docs_link(did: str, download: bool = False, user: dict = Depends(get_docs_user)):
+async def docs_link(did: str, download: bool = False, month: Optional[str] = None, user: dict = Depends(get_docs_user)):
     """Short-lived signed link to view / download a document without the login
     header (works in the phone app's WebView and in a new browser tab)."""
     d = await db.doc_files.find_one({"id": did, "deleted": {"$ne": True}, **_doc_visible_q(user)}, {"_id": 0, "id": 1})
     if not d:
         raise HTTPException(status_code=404, detail="Not found")
-    tok = jwt.encode({"typ": "doclink", "doc": did, "dl": bool(download), "uid": user["id"],
+    _coa_as_of(month)  # validate now, not when the link is opened
+    tok = jwt.encode({"typ": "doclink", "doc": did, "dl": bool(download), "uid": user["id"], "m": (month or "").strip() or None,
                       "exp": now_utc() + timedelta(minutes=15)}, JWT_SECRET, algorithm=JWT_ALGORITHM)
     crm_base = os.environ.get("FRONTEND_BASE_URL", "https://crm.mangalamagro.in").rstrip("/")
     return {"url": f"/api/docs/view/{tok}", "abs_url": f"{crm_base}/api/docs/view/{tok}"}
@@ -20712,8 +20754,9 @@ async def docs_view(tok: str):
     if not d:
         raise HTTPException(status_code=404, detail="Not found")
     prod = await db.doc_products.find_one({"id": d.get("product_id")}, {"_id": 0, "name": 1})
-    data, mime = await _doc_bytes(d)
-    name = _doc_download_name(d, prod).encode("ascii", "ignore").decode() or "document"
+    as_of = _coa_as_of(p.get("m"))
+    data, mime = await _doc_bytes(d, as_of)
+    name = _doc_download_name(d, prod, as_of).encode("ascii", "ignore").decode() or "document"
     disp = "attachment" if p.get("dl") else "inline"
     return Response(content=data, media_type=mime, headers={"Content-Disposition": f'{disp}; filename="{name}"',
                                                             "Cache-Control": "private, no-store"})
@@ -20724,6 +20767,8 @@ async def docs_send(body: DocSendInput, user: dict = Depends(get_current_user)):
     """Send documents to a lead on WhatsApp. Admins send straight away; an executive's pick goes to
     the admin for approval first (Document Approvals) and is sent when approved."""
     ctx = await _assert_chat_permitted(user, body.lead_id)
+    coa_month = (body.coa_month or "").strip() or None
+    _coa_as_of(coa_month)
     if user.get("role") != "admin":
         docs = []
         for did in body.doc_ids[:10]:
@@ -20738,15 +20783,16 @@ async def docs_send(body: DocSendInput, user: dict = Depends(get_current_user)):
                "lead_name": lead.get("name") or lead.get("company_name") or "", "phone": ctx["target_phone"],
                "requested_by": user["id"], "requested_by_name": user.get("name"),
                "doc_ids": [d["id"] for d in docs], "docs": docs, "caption": (body.caption or "").strip(),
-               "status": "pending", "created_at": iso(now_utc())}
+               "coa_month": coa_month, "status": "pending", "created_at": iso(now_utc())}
         await db.doc_send_requests.insert_one(req.copy())
         await log_activity(user["id"], "document_send_requested", lead["id"], {"request_id": req["id"], "docs": [d["title"] for d in docs]})
         return {"pending": True, "request_id": req["id"], "sent": [], "failed": []}
-    return await _docs_send_now(ctx, body.doc_ids, body.caption, user, user["id"])
+    return await _docs_send_now(ctx, body.doc_ids, body.caption, user, user["id"], coa_month=coa_month)
 
 
 async def _docs_send_now(ctx: dict, doc_ids: List[str], caption_in: Optional[str], viewer: dict, sender_id: str,
-                         approved_by: Optional[dict] = None) -> dict:
+                         approved_by: Optional[dict] = None, coa_month: Optional[str] = None) -> dict:
+    as_of = _coa_as_of(coa_month)
     target_phone = ctx["target_phone"]
     body = DocSendInput(lead_id=ctx["lead"]["id"], doc_ids=doc_ids, caption=caption_in)
     user = viewer
@@ -20759,10 +20805,10 @@ async def _docs_send_now(ctx: dict, doc_ids: List[str], caption_in: Optional[str
             failed.append({"id": did, "error": "not found"}); continue
         p = await db.doc_products.find_one({"id": d.get("product_id")}, {"_id": 0, "name": 1})
         try:
-            data, mime = await _doc_bytes(d)
+            data, mime = await _doc_bytes(d, as_of)
         except HTTPException as e:
             failed.append({"id": did, "error": e.detail}); continue
-        name = _doc_download_name(d, p)
+        name = _doc_download_name(d, p, as_of)
         stored = f"{uuid.uuid4().hex}{Path(name).suffix.lower() or '.pdf'}"
         (UPLOAD_DIR / stored).write_bytes(data)
         public_url = f"{crm_base_url}/api/uploads/{stored}"
@@ -20867,7 +20913,8 @@ async def doc_send_request_approve(rid: str, body: DsrDecision, user: dict = Dep
     try:
         ctx = await _assert_chat_permitted(user, r["lead_id"])
         caption = body.caption if body.caption is not None else r.get("caption")
-        res = await _docs_send_now(ctx, ids, caption, user, r["requested_by"], approved_by=user)
+        res = await _docs_send_now(ctx, ids, caption, user, r["requested_by"], approved_by=user,
+                                   coa_month=r.get("coa_month"))
     except HTTPException as e:
         await db.doc_send_requests.update_one({"id": rid}, {"$set": {"status": "pending"}})
         raise e

@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { MagnifyingGlass, Plus, FilePdf, UploadSimple, Eye, DownloadSimple, PencilSimple, Copy, Trash, LockSimple, Flask, UsersThree, X } from "@phosphor-icons/react";
 import { toast } from "sonner";
 import { api, errMsg } from "@/lib/api";
-import { openDoc, KIND_ORDER, KIND_COLORS } from "@/lib/docs";
+import { openDoc, KIND_ORDER, KIND_COLORS, thisMonth, monthLabel } from "@/lib/docs";
 import CoaMaker from "@/components/CoaMaker";
 
 /* Product Documents: one page per oil with its COAs, GCMS, TDS, MSDS ...
@@ -22,6 +22,7 @@ export default function Documents() {
   const [upload, setUpload] = useState(false);
   const [newOil, setNewOil] = useState(false);
   const [editors, setEditors] = useState(false);
+  const [coaMonth, setCoaMonth] = useState("");   // empty = today's dates; 'YYYY-MM' = COA for an old order
 
   const loadProducts = useCallback(async (query) => {
     try {
@@ -112,6 +113,16 @@ export default function Documents() {
                 </div>
               )}
             </div>
+            {docs.some((d) => d.source === "coa") && (
+              <div className={`mb-4 border px-3 py-2 flex flex-wrap items-center gap-2 text-xs ${coaMonth ? "border-[#B36200] bg-amber-50" : "border-gray-200 bg-gray-50"}`} data-testid="coa-month-bar">
+                <span className="font-bold uppercase tracking-widest text-[10px] text-gray-600">COA date</span>
+                <input type="month" value={coaMonth} max={thisMonth()} onChange={(e) => setCoaMonth(e.target.value)} className={inp + " py-1"} data-testid="coa-month" />
+                {coaMonth
+                  ? <><span className="text-[#B36200] font-bold">View / Download now give COAs dated {monthLabel(coaMonth)} (with that month's batch no.)</span>
+                      <button onClick={() => setCoaMonth("")} className="underline text-gray-600">back to current</button></>
+                  : <span className="text-gray-500">Current month. Pick an old month to give a COA for a customer's old order.</span>}
+              </div>
+            )}
             {!grouped.length && <div className="text-sm text-gray-400 border border-dashed border-gray-300 p-6 text-center">No documents for this oil yet.</div>}
             {grouped.map(([k, list]) => (
               <div key={k} className="mb-5">
@@ -133,8 +144,8 @@ export default function Documents() {
                         </div>
                       </div>
                       <div className="flex gap-1">
-                        <button onClick={() => openDoc(d.id).catch((e) => toast.error(errMsg(e, "Could not open")))} className="p-1.5 text-gray-600 hover:bg-gray-100" title="View"><Eye size={16} /></button>
-                        <button onClick={() => openDoc(d.id, { download: true, name: `${d.title}.pdf` }).catch((e) => toast.error(errMsg(e, "Could not download")))} className="p-1.5 text-gray-600 hover:bg-gray-100" title="Download"><DownloadSimple size={16} /></button>
+                        <button onClick={() => openDoc(d.id, { month: d.source === "coa" ? coaMonth : "" }).catch((e) => toast.error(errMsg(e, "Could not open")))} className="p-1.5 text-gray-600 hover:bg-gray-100" title="View"><Eye size={16} /></button>
+                        <button onClick={() => openDoc(d.id, { download: true, name: `${d.title}.pdf`, month: d.source === "coa" ? coaMonth : "" }).catch((e) => toast.error(errMsg(e, "Could not download")))} className="p-1.5 text-gray-600 hover:bg-gray-100" title="Download"><DownloadSimple size={16} /></button>
                         {meta.can_edit && d.source === "coa" && (
                           <>
                             <button onClick={() => setMaker({ existing: d })} className="p-1.5 text-gray-600 hover:bg-gray-100" title="Edit"><PencilSimple size={16} /></button>
