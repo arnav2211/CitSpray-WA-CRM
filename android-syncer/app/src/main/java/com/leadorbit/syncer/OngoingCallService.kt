@@ -27,6 +27,9 @@ class OngoingCallService : Service() {
         private const val CHANNEL = "leadorbit_wa_ongoing_channel"
         private const val NOTIF_ID = 4242
 
+        /** True while a WhatsApp call is in progress on this phone (a new call then rings silently). */
+        @Volatile var active = false
+
         fun start(ctx: Context, name: String) {
             val i = Intent(ctx, OngoingCallService::class.java).setAction(ACTION_START).putExtra("name", name)
             try {
@@ -51,10 +54,12 @@ class OngoingCallService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_STOP -> {
+                active = false
                 stopSelf()
                 return START_NOT_STICKY
             }
         }
+        active = true
         val name = intent?.getStringExtra("name").orEmpty().ifEmpty { "customer" }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(
@@ -87,5 +92,10 @@ class OngoingCallService : Service() {
             stopSelf()
         }
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        active = false
+        super.onDestroy()
     }
 }

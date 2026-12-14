@@ -278,6 +278,8 @@ export default function WaCall({ outgoing = false, routeId, leadId, autoAnswer =
     setPhase("connecting");
     setNote("Connecting…");
     try {
+      // claim first: every other phone stops ringing now, not after the microphone + connection are ready
+      try { await api.post(`/wa-calls/${id}/claim`); } catch (e) { if (e?.response?.status === 409) throw e; }
       const local = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });

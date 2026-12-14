@@ -10,6 +10,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.WindowManager
 import android.widget.ImageButton
 import android.widget.LinearLayout
@@ -93,6 +94,7 @@ class IncomingCallActivity : AppCompatActivity() {
         root.addView(text(name, 28f, bold = true, top = 20))
         if (phone.isNotEmpty() && phone != name) root.addView(text(phone, 15f, color = "#D1FAE5", top = 6))
         root.addView(text("Incoming call…", 15f, color = "#D1FAE5", top = 10))
+        root.addView(text("Volume or power key = silence", 12f, color = "#6EE7B7", top = 6))
 
         val spacer = android.view.View(this).apply { layoutParams = LinearLayout.LayoutParams(1, 0, 1f) }
         root.addView(spacer)
@@ -122,7 +124,18 @@ class IncomingCallActivity : AppCompatActivity() {
         setContentView(root)
     }
 
+    // Volume keys silence the ringing (like a normal incoming call); the call keeps showing
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
+            keyCode == KeyEvent.KEYCODE_VOLUME_MUTE) {
+            WaCallNotifier.silence("volume key on ringing screen")
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     private fun answer() {
+        WaCallNotifier.claim(this, callId)      // the other phones stop ringing now
         WaCallNotifier.clear(this, callId)
         // MainActivity shows the call over the lock screen too (no unlock needed)
         startActivity(WaCallNotifier.answerIntent(this, callId))

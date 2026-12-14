@@ -17952,6 +17952,25 @@ WA_CALLING_DEFAULTS = {
     "citspray": {"enabled": False, "ring": "owner_then_all", "outgoing": True},
 }
 WA_CALL_ESCALATE_SECONDS = 15
+# "Answer" tapped on one phone -> the call is CLAIMED at once and every other phone stops ringing,
+# before the slow part (call screen loading, microphone, Meta's pre_accept/accept). If that phone
+# never completes the answer, the claim lapses after this many seconds and the others ring again.
+WA_CALL_CLAIM_SECONDS = 25
+
+
+def _wa_claim_cutoff() -> str:
+    return iso(now_utc() - timedelta(seconds=WA_CALL_CLAIM_SECONDS))
+
+
+def _wa_claim_free_q(user_id: Optional[str]) -> dict:
+    """Mongo filter: nobody else is answering this call right now."""
+    return {"$or": [{"claimed_by": {"$in": [None, user_id] if user_id else [None]}},
+                    {"claimed_at": {"$lt": _wa_claim_cutoff()}}]}
+
+
+def _wa_claimed_by_other(c: dict, user_id: Optional[str]) -> bool:
+    return bool(c.get("claimed_by") and c.get("claimed_by") != user_id
+                and (c.get("claimed_at") or "") >= _wa_claim_cutoff())
 
 
 async def _wa_calling_cfg(company: str) -> dict:
@@ -18053,17 +18072,32 @@ def _wa_call_public(c: dict) -> dict:
                                    "created_at", "accepted_at", "ended_at", "duration")}
 
 
-async def _wa_call_escalate(call_id: str) -> None:
-    await asyncio.sleep(WA_CALL_ESCALATE_SECONDS)
+async def _wa_call_ring_more(call_id: str) -> int:
+    """Owner-first stage over: ring everyone else available. Returns how many more phones ring."""
     c = await db.wa_calls.find_one({"id": call_id}, {"_id": 0})
-    if not c or c.get("status") != "ringing":
-        return
+    if not c or c.get("status") != "ringing" or c.get("escalated"):
+        return 0
+    if _wa_claimed_by_other(c, None):     # someone is answering - try again if that lapses
+        async def _later():
+            await asyncio.sleep(WA_CALL_CLAIM_SECONDS + 2)
+            await _wa_call_ring_more(call_id)
+        asyncio.create_task(_later())
+        return 0
     lead = await db.leads.find_one({"id": c.get("lead_id")}, {"_id": 0, "assigned_to": 1}) if c.get("lead_id") else None
     more = [u for u in await _wa_call_targets(c["company"], lead, "all") if u not in (c.get("ring_to") or [])]
+    upd: Dict[str, Any] = {"$set": {"escalated": True}}
     if more:
-        res = await db.wa_calls.update_one({"id": call_id, "status": "ringing"}, {"$addToSet": {"ring_to": {"$each": more}}})
-        if res.modified_count:        # not if someone answered in the meantime
-            await _wa_call_push(more, {"type": "wa_call", "action": "ring", "call": _wa_call_public(c)})
+        upd["$addToSet"] = {"ring_to": {"$each": more}}
+    res = await db.wa_calls.update_one({"id": call_id, "status": "ringing", **_wa_claim_free_q(None)}, upd)
+    if res.modified_count and more:       # not if someone answered in the meantime
+        await _wa_call_push(more, {"type": "wa_call", "action": "ring", "call": _wa_call_public(c)})
+        return len(more)
+    return 0
+
+
+async def _wa_call_escalate(call_id: str) -> None:
+    await asyncio.sleep(WA_CALL_ESCALATE_SECONDS)
+    await _wa_call_ring_more(call_id)
 
 
 async def _wa_call_event(company: str, wc: dict, phone_number_id: Optional[str], contacts: list) -> None:
@@ -18511,7 +18545,7 @@ async def my_ringing_wa_calls(user: dict = Depends(get_current_user)):
     since = iso(now_utc() - timedelta(seconds=90))
     out = []
     async for c in db.wa_calls.find({"status": "ringing", "ring_to": user["id"], "dismissed_by": {"$ne": user["id"]},
-                                     "created_at": {"$gte": since}}, {"_id": 0}):
+                                     "created_at": {"$gte": since}, **_wa_claim_free_q(user["id"])}, {"_id": 0}):
         out.append(_wa_call_public(c))
     return out
 
@@ -18645,7 +18679,10 @@ async def get_wa_call(call_id: str, user: dict = Depends(get_current_user)):
         raise HTTPException(status_code=403, detail="Not your call")
     out = _wa_call_public(c)
     out["direction"] = c.get("direction") or "incoming"
-    if c.get("status") == "ringing":
+    if c.get("status") == "ringing" and _wa_claimed_by_other(c, user["id"]):
+        out["status"] = "answering"
+        out["answered_by_name"] = c.get("claimed_by_name")
+    elif c.get("status") == "ringing":
         out["offer_sdp"] = c.get("offer_sdp")
     if c.get("direction") == "outgoing" and c.get("answered_by") == user["id"]:
         out["answer_sdp"] = c.get("answer_sdp")
@@ -18656,18 +18693,64 @@ class WaCallAnswerInput(BaseModel):
     sdp: str
 
 
+async def _wa_call_taken_error(call_id: str) -> HTTPException:
+    cur = await db.wa_calls.find_one({"id": call_id}, {"_id": 0, "status": 1, "answered_by_name": 1, "claimed_by_name": 1})
+    who = (cur or {}).get("answered_by_name") or ((cur or {}).get("claimed_by_name") if (cur or {}).get("status") == "ringing" else None)
+    return HTTPException(status_code=409, detail=f"Already answered by {who}" if who else "This call has ended")
+
+
+async def _wa_call_claim_lapse(call_id: str, user_id: str, claimed_at: str) -> None:
+    """The phone that tapped Answer never connected: let the others ring again."""
+    await asyncio.sleep(WA_CALL_CLAIM_SECONDS + 1)
+    c = await db.wa_calls.find_one_and_update(
+        {"id": call_id, "status": "ringing", "claimed_by": user_id, "claimed_at": claimed_at},
+        {"$set": {"claimed_by": None, "claimed_by_name": None, "claimed_at": None}},
+        return_document=True, projection={"_id": 0})
+    if not c:
+        return
+    try:
+        if (now_utc() - datetime.fromisoformat(c["created_at"])).total_seconds() > 75:
+            return
+    except Exception:
+        return
+    again = [u for u in (c.get("ring_to") or []) if u != user_id and u not in (c.get("dismissed_by") or [])]
+    logger.info(f"wa-call: answer on {user_id[:8]} never completed - ringing {len(again)} again ({call_id[-10:]})")
+    if again:
+        await _wa_call_push(again, {"type": "wa_call", "action": "ring", "call": _wa_call_public(c)})
+
+
+@api.post("/wa-calls/{call_id}/claim")
+async def claim_wa_call(call_id: str, user: dict = Depends(get_current_user)):
+    """Answer tapped on this phone: every other phone stops ringing NOW (the real accept follows a
+    few seconds later, once the call screen and microphone are ready)."""
+    if user["role"] == "data_entry":
+        raise HTTPException(status_code=403, detail="Not allowed")
+    now = iso(now_utc())
+    c = await db.wa_calls.find_one_and_update(
+        {"id": call_id, "status": "ringing", **_wa_claim_free_q(user["id"])},
+        {"$set": {"claimed_by": user["id"], "claimed_by_name": user.get("name"), "claimed_at": now}},
+        return_document=True, projection={"_id": 0})
+    if not c:
+        raise await _wa_call_taken_error(call_id)
+    others = [u for u in (c.get("ring_to") or []) if u != user["id"]]
+    await _wa_call_clear(others, call_id, f"answered by {user.get('name')}")
+    asyncio.create_task(_wa_call_claim_lapse(call_id, user["id"], now))
+    return {"ok": True}
+
+
 @api.post("/wa-calls/{call_id}/accept")
 async def accept_wa_call(call_id: str, body: WaCallAnswerInput, user: dict = Depends(get_current_user)):
     if user["role"] == "data_entry":
         raise HTTPException(status_code=403, detail="Not allowed")
     c = await db.wa_calls.find_one_and_update(
-        {"id": call_id, "status": "ringing"},
+        {"id": call_id, "status": "ringing", **_wa_claim_free_q(user["id"])},
         {"$set": {"status": "answering", "answered_by": user["id"], "answered_by_name": user.get("name")}},
         return_document=True, projection={"_id": 0})
     if not c:
-        cur = await db.wa_calls.find_one({"id": call_id}, {"_id": 0, "status": 1, "answered_by_name": 1})
-        raise HTTPException(status_code=409, detail=("Already answered by " + (cur or {}).get("answered_by_name", "someone"))
-                            if (cur or {}).get("answered_by_name") else "This call has ended")
+        raise await _wa_call_taken_error(call_id)
+    if c.get("claimed_by") != user["id"]:      # answered without a claim (older app): stop the others now
+        await _wa_call_clear([u for u in (c.get("ring_to") or []) if u != user["id"]], call_id,
+                             f"answered by {user.get('name')}")
     session = {"sdp_type": "answer", "sdp": body.sdp}
     try:
         await _wa_call_graph(c["company"], {"call_id": call_id, "action": "pre_accept", "session": session})
@@ -18747,6 +18830,15 @@ async def decline_wa_call(call_id: str, user: dict = Depends(get_current_user)):
         return {"ok": True}
     await _wa_call_clear([user["id"]], call_id, "declined")
     if set(c.get("ring_to") or []) <= set(c.get("dismissed_by") or []):
+        # Like IndiaMART PNS: one person declining never ends the call for the others. If only the
+        # owner was rung so far (owner-first stage), ring everyone else NOW instead of rejecting.
+        if not c.get("escalated") and (await _wa_calling_cfg(c["company"])).get("ring") != "admins":
+            if await _wa_call_ring_more(call_id):
+                return {"ok": True}
+            c = await db.wa_calls.find_one({"id": call_id}, {"_id": 0}) or c
+            if c.get("status") != "ringing" or not set(c.get("ring_to") or []) <= set(c.get("dismissed_by") or []):
+                return {"ok": True}
+        # everyone it rang has declined: nobody is left to take it
         res = await db.wa_calls.update_one({"id": call_id, "status": "ringing"}, {"$set": {"status": "rejected"}})
         if res.modified_count:
             try:

@@ -198,6 +198,9 @@ class CallActivity : AppCompatActivity() {
 
     private fun stopRinging(i: Intent?) {
         val callId = i?.getStringExtra("wa_call_id") ?: return
+        // answering (from the notification or the ringing screen): claim it so the other phones
+        // stop ringing right away; the server ignores a second claim by the same person
+        if (WaCallNotifier.isRinging(callId)) WaCallNotifier.claim(this, callId)
         WaCallNotifier.clear(this, callId)
         try {
             startService(Intent(this, NotificationSyncService::class.java).apply {
