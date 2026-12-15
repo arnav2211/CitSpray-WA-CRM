@@ -64,6 +64,7 @@ export default function Settings() {
   const section = SECTIONS.some((s) => s.k === params.get("section")) ? params.get("section") : "whatsapp";
   const setSection = (k) => setParams({ section: k }, { replace: true });
   const [find, setFind] = useState("");
+  const [findArmed, setFindArmed] = useState(false);
   const [cfg, setCfg] = useState(null);
   const [hooks, setHooks] = useState(null);
   const [form, setForm] = useState({});
@@ -153,7 +154,10 @@ export default function Settings() {
         <nav className="w-full md:w-60 shrink-0 md:sticky md:top-4 border-b md:border-b-0 border-gray-200 pb-1 md:pb-0" data-testid="settings-sections">
           <div className="relative mb-2 hidden md:block">
             <MagnifyingGlass size={14} className="absolute left-2.5 top-2.5 text-gray-400" />
+            {/* readOnly until clicked: browsers never autofill a read-only box (it used to get "admin") */}
             <input value={find} onChange={(e) => setFind(e.target.value)} placeholder="Find a setting..."
+              type="search" name="settings-find" autoComplete="off" readOnly={!findArmed}
+              onFocus={() => setFindArmed(true)} onPointerDown={() => setFindArmed(true)}
               className="w-full border border-gray-300 bg-white pl-8 pr-2 py-1.5 text-sm outline-none focus:border-[#002FA7]" data-testid="settings-find" />
           </div>
           <div className="flex md:flex-col gap-1 overflow-x-auto">
