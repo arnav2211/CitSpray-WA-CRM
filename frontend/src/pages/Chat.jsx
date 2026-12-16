@@ -325,9 +325,10 @@ export default function Chat({ international = false }) {
     return () => clearTimeout(t);
   }, [searchMode, search, runMessageSearch]);
 
-  // Load execs for admin filter
+  // Load execs: admin filter/reassign lists, and for everyone the "Assigned to" /
+  // "sent by" names (executives used to see "Unassigned" on their own chats).
+  // Non-admins get names only from /users; every people dropdown stays admin-only.
   useEffect(() => {
-    if (!isAdmin) return;
     api.get("/users").then(({ data }) => setExecs(data.filter(u => u.role === "executive" || u.role === "admin"))).catch(() => {});
   }, [isAdmin]);
 
