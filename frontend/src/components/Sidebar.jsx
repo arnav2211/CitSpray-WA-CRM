@@ -2,7 +2,7 @@ import React from "react";
 import { NavLink, useNavigate } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import {
-  ChartBar, Users, Kanban, Bell, Gear, PaperPlaneTilt, SignOut, Compass, Sliders, ChatTeardropDots, X, ChatTeardropText, ArrowsLeftRight, Megaphone, PlusCircle, ClipboardText, PhoneCall, Calculator, CalendarCheck, Globe, WhatsappLogo, AndroidLogo, UsersThree, Sparkle, Handshake, Recycle, Fingerprint, Files, FilmStrip, Stamp, DotsThreeVertical, CreditCard,
+  ChartBar, Users, Kanban, Bell, Gear, PaperPlaneTilt, SignOut, Compass, Sliders, ChatTeardropDots, X, ChatTeardropText, ArrowsLeftRight, Megaphone, PlusCircle, ClipboardText, PhoneCall, Calculator, CalendarCheck, Globe, WhatsappLogo, AndroidLogo, UsersThree, Sparkle, Handshake, Recycle, Fingerprint, Files, FilmStrip, Stamp, DotsThreeVertical, CreditCard, GraduationCap,
 } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
 import { api, errMsg } from "@/lib/api";
@@ -44,6 +44,14 @@ export default function Sidebar({ mobileOpen = false, onClose }) {
   // LeadOrbit Android app download (hidden inside the app's own WebView)
   const [appVer, setAppVer] = useState(null);
   const [recHelp, setRecHelp] = useState(false);
+  const [trainUrl, setTrainUrl] = useState("");
+  const openTraining = async () => {
+    setMenuOpen(false);
+    try {
+      const { data } = await api.post("/training-video/link");
+      setTrainUrl(`${window.location.origin}${data.url}`);
+    } catch (e) { toast.error(errMsg(e, "Training video is not available")); }
+  };
   const inAndroidApp = typeof navigator !== "undefined" && /; wv\)/.test(navigator.userAgent || "");
   useEffect(() => {
     if (inAndroidApp) return;
@@ -256,6 +264,12 @@ export default function Sidebar({ mobileOpen = false, onClose }) {
                     <PhoneCall size={16} weight="fill" /> Call recording setup
                   </button>
                 )}
+                {user?.role !== "data_entry" && (
+                  <button type="button" onClick={openTraining} data-testid="training-video-btn"
+                    className="w-full flex items-center gap-2 px-3 py-2 hover:bg-gray-100 text-left text-[#002FA7]">
+                    <GraduationCap size={16} weight="fill" /> Training video
+                  </button>
+                )}
                 {appVer?.apk_url && (
                   <a href={appVer.apk_url} download data-testid="download-app-link" onClick={() => setMenuOpen(false)}
                     className="w-full flex items-center gap-2 px-3 py-2 hover:bg-gray-100 text-[#1B7A47]"
@@ -281,6 +295,17 @@ export default function Sidebar({ mobileOpen = false, onClose }) {
             <DotsThreeVertical size={18} className="text-gray-500 shrink-0" />
           </button>
           {recHelp && <RecordingSetupModal onClose={() => setRecHelp(false)} />}
+          {trainUrl && (
+            <div className="fixed inset-0 z-[70] bg-black/80 flex items-center justify-center p-3" onClick={() => setTrainUrl("")} data-testid="training-video-modal">
+              <div onClick={(e) => e.stopPropagation()} className="w-full max-w-5xl">
+                <div className="flex items-center justify-between text-white mb-2">
+                  <div className="font-chivo font-black text-base">LeadOrbit training video <span className="font-normal text-xs text-gray-300">· Hindi · 6 min</span></div>
+                  <button type="button" onClick={() => setTrainUrl("")} className="p-1.5 hover:bg-white/10" title="Close" data-testid="training-video-close"><X size={20} /></button>
+                </div>
+                <video src={trainUrl} className="w-full max-h-[80vh] bg-black" controls autoPlay playsInline controlsList="nodownload" />
+              </div>
+            </div>
+          )}
         </div>
       </aside>
     </>

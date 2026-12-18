@@ -21150,6 +21150,11 @@ async def daily_video_stream(tok: str, request: Request):
     path = DAILY_VIDEO_DIR / (v or {}).get("file", "-")
     if not v or not path.is_file():
         raise HTTPException(status_code=404, detail="Not found")
+    return _stream_mp4(path, request)
+
+
+def _stream_mp4(path: Path, request: Request):
+    """MP4 with Range support (seeking in the <video> tag)."""
     size = path.stat().st_size
     start, end = 0, size - 1
     rng = request.headers.get("range") or ""
@@ -21179,6 +21184,30 @@ async def daily_video_stream(tok: str, request: Request):
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
         return StreamingResponse(chunks(), status_code=206, media_type="video/mp4", headers=headers)
     return StreamingResponse(chunks(), media_type="video/mp4", headers=headers)
+
+
+# ---- CRM training video (account menu -> "Training video"): one fixed file, replaced by dropping a new
+# crm_training.mp4 into backend/daily_videos (already inside the nightly backup).
+TRAINING_VIDEO = DAILY_VIDEO_DIR / "crm_training.mp4"
+
+
+@api.post("/training-video/link")
+async def training_video_link(user: dict = Depends(get_current_user)):
+    if not TRAINING_VIDEO.is_file():
+        raise HTTPException(status_code=404, detail="No training video yet")
+    tok = jwt.encode({"typ": "tvlink", "uid": user["id"], "exp": now_utc() + timedelta(hours=3)}, JWT_SECRET, algorithm=JWT_ALGORITHM)
+    return {"url": f"/api/training-video/stream/{tok}"}
+
+
+@api.get("/training-video/stream/{tok}")
+async def training_video_stream(tok: str, request: Request):
+    try:
+        p = jwt.decode(tok, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    except Exception:
+        raise HTTPException(status_code=403, detail="Link expired - reopen the video in the CRM")
+    if p.get("typ") != "tvlink" or not TRAINING_VIDEO.is_file():
+        raise HTTPException(status_code=403, detail="Invalid link")
+    return _stream_mp4(TRAINING_VIDEO, request)
 
 
 # ---- admin: queue + report
