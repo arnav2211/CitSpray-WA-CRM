@@ -1,4 +1,5 @@
 import React from "react";
+import { createPortal } from "react-dom";
 import { NavLink, useNavigate } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import {
@@ -295,7 +296,8 @@ export default function Sidebar({ mobileOpen = false, onClose }) {
             <DotsThreeVertical size={18} className="text-gray-500 shrink-0" />
           </button>
           {recHelp && <RecordingSetupModal onClose={() => setRecHelp(false)} />}
-          {trainUrl && (
+          {/* portal: the sidebar is its own stacking box, a "fixed" child would stay inside it */}
+          {trainUrl && createPortal(
             <div className="fixed inset-0 z-[70] bg-black/80 flex items-center justify-center p-3" onClick={() => setTrainUrl("")} data-testid="training-video-modal">
               <div onClick={(e) => e.stopPropagation()} className="w-full max-w-5xl">
                 <div className="flex items-center justify-between text-white mb-2">
@@ -304,7 +306,8 @@ export default function Sidebar({ mobileOpen = false, onClose }) {
                 </div>
                 <video src={trainUrl} className="w-full max-h-[80vh] bg-black" controls autoPlay playsInline controlsList="nodownload" />
               </div>
-            </div>
+            </div>,
+            document.body
           )}
         </div>
       </aside>
