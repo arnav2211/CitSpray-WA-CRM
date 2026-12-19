@@ -16413,6 +16413,7 @@ class PhoneStatusInput(BaseModel):
     # app 2.3.3+: calls with no recording found - the files near each and why they were skipped
     unmatched: Optional[List[Dict[str, Any]]] = None
     newest_files: Optional[List[Dict[str, Any]]] = None
+    loop: Optional[Dict[str, Any]] = None
 
 
 @api.post("/calls/phone-status")

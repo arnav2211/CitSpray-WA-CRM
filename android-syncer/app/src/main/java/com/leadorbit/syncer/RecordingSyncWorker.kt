@@ -137,6 +137,10 @@ class RecordingSyncWorker(context: Context, params: WorkerParameters) : Coroutin
     private var lastError = ""
     // 2.3.3: for calls whose recording was not found - which files were near it and why each was skipped
     private val unmatched = JSONArray()
+    // 2.3.4: what the check loop itself saw (call-log rows, already handled, too fresh)
+    private val loopInfo = JSONObject()
+    private var skippedDone = 0
+    private var skippedFresh = 0
 
     override suspend fun doWork(): Result {
         val token = prefs.getString("auth_token", null) ?: return Result.success()
@@ -171,9 +175,9 @@ class RecordingSyncWorker(context: Context, params: WorkerParameters) : Coroutin
         done.removeAll { (it.toLongOrNull() ?: 0L) < since }       // forget old entries
         for (call in callsSince(since, minSeconds)) {
             if (uploaded >= MAX_UPLOADS_PER_RUN) break
-            if (done.contains(call.date.toString())) continue
+            if (done.contains(call.date.toString())) { skippedDone++; continue }
             val end = call.date + call.duration * 1000L
-            if (now < end + 15_000L) continue                       // recorder may still be writing
+            if (now < end + 15_000L) { skippedFresh++; continue }   // recorder may still be writing
             scanned++
             val rec = findRecording(call)
             if (rec == null) {                                       // try again next run (until 72 h old)
@@ -211,19 +215,29 @@ class RecordingSyncWorker(context: Context, params: WorkerParameters) : Coroutin
         val cursor = applicationContext.contentResolver.query(
             CallLog.Calls.CONTENT_URI,
             arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.DATE, CallLog.Calls.DURATION, CallLog.Calls.TYPE),
-            "${CallLog.Calls.DATE} > ? AND ${CallLog.Calls.DURATION} >= ?",
-            arrayOf(since.toString(), maxOf(1, minSeconds).toString()),
+            // 2.3.4: only the date is filtered in SQL; the talk time is checked here (some phones'
+            // call-log providers do not compare the duration column reliably)
+            "${CallLog.Calls.DATE} > ?",
+            arrayOf(since.toString()),
             "${CallLog.Calls.DATE} DESC"                            // newest first: today's calls first
         ) ?: return out
+        var rows = 0
+        val newest = JSONArray()
         cursor.use {
             while (it.moveToNext() && out.size < 400) {
-                val number = it.getString(0) ?: continue
+                rows++
+                val number = it.getString(0) ?: ""
                 val type = it.getInt(3)
+                val dur = it.getInt(2)
+                if (newest.length() < 10) newest.put(JSONObject().put("at", it.getLong(1)).put("dur", dur).put("type", type)
+                    .put("tail", number.filter { c -> c.isDigit() }.takeLast(4)))
                 if (type != CallLog.Calls.INCOMING_TYPE && type != CallLog.Calls.OUTGOING_TYPE) continue
                 if (number.isBlank()) continue
-                out.add(CallEntry(number, it.getLong(1), it.getInt(2), type == CallLog.Calls.INCOMING_TYPE))
+                if (dur < maxOf(1, minSeconds)) continue
+                out.add(CallEntry(number, it.getLong(1), dur, type == CallLog.Calls.INCOMING_TYPE))
             }
         }
+        loopInfo.put("rows", rows).put("kept", out.size).put("min_seconds", minSeconds).put("newest", newest)
         return out
     }
 
@@ -551,6 +565,8 @@ class RecordingSyncWorker(context: Context, params: WorkerParameters) : Coroutin
                 .put("recorder_folders", recorderFolders())
                 .put("pending_delete", pending().length())
                 .put("unmatched", unmatched).put("newest_files", newestFiles())
+                .put("loop", loopInfo.put("done", skippedDone).put("fresh", skippedFresh)
+                    .put("done_set", prefs.getStringSet(PREF_DONE, emptySet())!!.size).put("used_files", usedFiles.size))
             if (!health.has("last_found_at")) health.put("last_found_at", 0)
             val body = health.toString().toRequestBody("application/json".toMediaTypeOrNull())
             http.newCall(Request.Builder().url(HEALTH_URL).addHeader("Authorization", "Bearer $token").post(body).build())
