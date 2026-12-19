@@ -17459,6 +17459,260 @@ async def promise_tracker_task():
         logger.warning(f"promise_tracker_task failed: {e}")
 
 
+# ------------- Special calling (Fragvansh) -------------
+# Hand-picked call lists (built outside the CRM and imported) that one person works
+# through: every company moves along a small pipeline, each call gets a remark, and
+# the report shows where the orders are getting stuck.
+SPECIAL_STAGES = ["new", "no_answer", "call_later", "talked", "interested", "sample_sent",
+                  "quote_sent", "negotiation", "won", "lost"]
+_SPECIAL_IST = timezone(timedelta(hours=5, minutes=30))
+SPECIAL_OPEN = ["no_answer", "call_later", "talked", "interested", "sample_sent", "quote_sent", "negotiation"]
+SPECIAL_STUCK = ["price_high", "has_supplier", "no_requirement", "small_qty", "wants_sample", "wants_credit",
+                 "owner_not_available", "quality_doubt", "transport", "not_reachable", "wrong_number", "other"]
+
+
+class SpecialUpdateInput(BaseModel):
+    stage: Optional[str] = None
+    stuck_reason: Optional[str] = None
+    next_at: Optional[str] = None        # YYYY-MM-DD, "" clears it
+    remark: Optional[str] = None
+    order_value: Optional[float] = None
+    contact: Optional[str] = None
+    add_phone: Optional[str] = None
+
+
+class SpecialImportInput(BaseModel):
+    list_name: str
+    assigned_to: str
+    note: Optional[str] = ""
+    rows: List[Dict[str, Any]]
+
+
+def _special_phone_forms(phones: List[str]) -> List[str]:
+    out = []
+    for p in phones or []:
+        d = re.sub(r"\D+", "", p or "")
+        if len(d) >= 10:
+            t = d[-10:]
+            out += [t, "91" + t, "+91" + t, "0" + t]
+    return out
+
+
+def _special_can(user: dict, company: str):
+    if company != "fragvansh":
+        raise HTTPException(status_code=404, detail="Special calling is only for Fragvansh")
+    if user.get("role") == "data_entry":
+        raise HTTPException(status_code=403, detail="Not allowed")
+
+
+@api.get("/special-calling")
+async def special_calling_list(list_id: Optional[str] = None, user: dict = Depends(get_current_user),
+                               x_company: Optional[str] = Header(None, alias="X-Company")):
+    company = _resolve_company(user, x_company)
+    _special_can(user, company)
+    base: Dict[str, Any] = {"company": company}
+    if user["role"] != "admin":
+        base["assigned_to"] = user["id"]
+    lists: List[dict] = []
+    async for r in db.special_calls.aggregate([
+            {"$match": base},
+            {"$group": {"_id": "$list_id", "name": {"$first": "$list_name"}, "n": {"$sum": 1},
+                        "created_at": {"$min": "$created_at"}}},
+            {"$sort": {"created_at": -1}}]):
+        lists.append({"id": r["_id"], "name": r["name"], "count": r["n"], "created_at": r["created_at"]})
+    if not lists:
+        return {"lists": [], "rows": [], "report": None, "stages": SPECIAL_STAGES, "stuck": SPECIAL_STUCK}
+    if not list_id or list_id not in [l["id"] for l in lists]:
+        list_id = lists[0]["id"]
+    rows = await db.special_calls.find({**base, "list_id": list_id}, {"_id": 0}).sort("sr", 1).to_list(5000)
+
+    # Calls really made to these numbers (from the phone's call log), since the list was loaded.
+    since = min((r.get("created_at") or "") for r in rows) if rows else ""
+    by_phone: Dict[str, List[dict]] = {}
+    forms = _special_phone_forms([p for r in rows for p in (r.get("phones") or [])])
+    if forms:
+        async for c in db.call_logs.find(
+                {"phone": {"$in": forms}, "call_start_at": {"$gte": since[:10]}},
+                {"_id": 0, "phone": 1, "call_start_at": 1, "duration_seconds": 1, "outcome": 1, "direction": 1,
+                 "by_user_name": 1, "ai_summary.summary": 1, "ai_summary.interest": 1,
+                 "ai_summary.next_step": 1}).sort("call_start_at", -1).limit(5000):
+            by_phone.setdefault(re.sub(r"\D+", "", c.get("phone") or "")[-10:], []).append(c)
+    # Is the company already a lead (so WhatsApp can be opened)?
+    lead_by_phone: Dict[str, str] = {}
+    if forms:
+        async for l in db.leads.find({"company": company, "phone": {"$in": forms}}, {"_id": 0, "id": 1, "phone": 1}).limit(5000):
+            lead_by_phone[re.sub(r"\D+", "", l.get("phone") or "")[-10:]] = l["id"]
+
+    today = datetime.now(_SPECIAL_IST).strftime("%Y-%m-%d")
+    now = now_utc()
+    funnel = {s: 0 for s in SPECIAL_STAGES}
+    stuck: Dict[str, int] = {}
+    aging: List[dict] = []
+    rep = {"total": len(rows), "called": 0, "connected": 0, "calls": 0, "talk_seconds": 0, "not_called": 0,
+           "due_today": 0, "overdue": 0, "no_next_date": 0, "no_remark": 0, "won_value": 0.0, "updated_today": 0}
+    for r in rows:
+        calls: List[dict] = []
+        for p in r.get("phones") or []:
+            calls += by_phone.get(re.sub(r"\D+", "", p)[-10:], [])
+            r["lead_id"] = r.get("lead_id") or lead_by_phone.get(re.sub(r"\D+", "", p)[-10:])
+        calls.sort(key=lambda c: c.get("call_start_at") or "", reverse=True)
+        conn = [c for c in calls if c.get("outcome") == "connected" and int(c.get("duration_seconds") or 0) > 0]
+        r["calls"] = len(calls)
+        r["calls_connected"] = len(conn)
+        r["talk_seconds"] = sum(int(c.get("duration_seconds") or 0) for c in conn)
+        r["last_call_at"] = calls[0].get("call_start_at") if calls else None
+        ai = next((c.get("ai_summary") for c in calls if (c.get("ai_summary") or {}).get("summary")), None)
+        r["last_ai"] = ai
+        stage = r.get("stage") or "new"
+        funnel[stage] = funnel.get(stage, 0) + 1
+        rep["calls"] += len(calls)
+        rep["talk_seconds"] += r["talk_seconds"]
+        rep["called"] += 1 if calls else 0
+        rep["connected"] += 1 if conn else 0
+        if not calls and stage == "new":
+            rep["not_called"] += 1
+        if (r.get("last_update_at") or "")[:10] and _iso_to_ist_day(r.get("last_update_at")) == today:
+            rep["updated_today"] += 1
+        if stage == "won":
+            rep["won_value"] += float(r.get("order_value") or 0)
+        if stage in SPECIAL_OPEN or stage == "lost":
+            k = r.get("stuck_reason") or ("not_set" if stage != "lost" else "other")
+            if stage == "lost" or r.get("stuck_reason"):
+                stuck[k] = stuck.get(k, 0) + 1
+        if stage in SPECIAL_OPEN:
+            nx = r.get("next_at") or ""
+            if not nx:
+                rep["no_next_date"] += 1
+            elif nx < today:
+                rep["overdue"] += 1
+            elif nx == today:
+                rep["due_today"] += 1
+            try:
+                days = (now - datetime.fromisoformat((r.get("stage_at") or r.get("created_at")).replace("Z", "+00:00"))).days
+            except Exception:
+                days = 0
+            r["days_in_stage"] = days
+            if stage in ("interested", "sample_sent", "quote_sent", "negotiation") and days >= 3:
+                aging.append({"id": r["id"], "name": r.get("name"), "stage": stage, "days": days,
+                              "stuck_reason": r.get("stuck_reason"), "next_at": nx})
+        if calls and not (r.get("remarks") or []):
+            rep["no_remark"] += 1
+    aging.sort(key=lambda a: -a["days"])
+    rep.update({"funnel": funnel, "stuck": stuck, "aging": aging[:30], "today": today})
+    return {"lists": lists, "list_id": list_id, "rows": rows, "report": rep,
+            "stages": SPECIAL_STAGES, "stuck": SPECIAL_STUCK}
+
+
+def _iso_to_ist_day(s: Optional[str]) -> str:
+    try:
+        return datetime.fromisoformat((s or "").replace("Z", "+00:00")).astimezone(_SPECIAL_IST).strftime("%Y-%m-%d")
+    except Exception:
+        return ""
+
+
+@api.post("/special-calling/{sid}/update")
+async def special_calling_update(sid: str, body: SpecialUpdateInput, user: dict = Depends(get_current_user),
+                                 x_company: Optional[str] = Header(None, alias="X-Company")):
+    company = _resolve_company(user, x_company)
+    _special_can(user, company)
+    row = await db.special_calls.find_one({"id": sid, "company": company}, {"_id": 0})
+    if not row:
+        raise HTTPException(status_code=404, detail="Not found")
+    if user["role"] != "admin" and row.get("assigned_to") != user["id"]:
+        raise HTTPException(status_code=403, detail="Not your list")
+    now = iso(now_utc())
+    sets: Dict[str, Any] = {"last_update_at": now, "last_update_by": user.get("name")}
+    push: Dict[str, Any] = {}
+    stage = row.get("stage") or "new"
+    if body.stage is not None:
+        if body.stage not in SPECIAL_STAGES:
+            raise HTTPException(status_code=400, detail="Unknown stage")
+        if body.stage != stage:
+            sets["stage"], sets["stage_at"] = body.stage, now
+            stage = body.stage
+            if stage in ("won", "lost", "new"):
+                sets["next_at"] = ""
+    if body.stuck_reason is not None:
+        if body.stuck_reason and body.stuck_reason not in SPECIAL_STUCK:
+            raise HTTPException(status_code=400, detail="Unknown reason")
+        sets["stuck_reason"] = body.stuck_reason
+    if body.next_at is not None:
+        if body.next_at and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", body.next_at):
+            raise HTTPException(status_code=400, detail="next_at must be YYYY-MM-DD")
+        if stage not in ("won", "lost"):
+            sets["next_at"] = body.next_at
+    if body.order_value is not None:
+        sets["order_value"] = max(0.0, float(body.order_value))
+    if body.contact is not None:
+        sets["contact"] = body.contact.strip()[:120]
+    if body.add_phone:
+        p = normalize_phone_display(body.add_phone)
+        if len(re.sub(r"\D+", "", p)) < 10:
+            raise HTTPException(status_code=400, detail="Phone number looks wrong")
+        if p not in (row.get("phones") or []):
+            push["phones"] = p
+    text = (body.remark or "").strip()
+    if text:
+        push["remarks"] = {"id": str(uuid.uuid4()), "by_id": user["id"], "by_name": user.get("name"),
+                           "at": now, "text": text[:2000], "stage": stage}
+    upd: Dict[str, Any] = {"$set": sets}
+    if push:
+        upd["$push"] = push
+    await db.special_calls.update_one({"id": sid}, upd)
+    return await db.special_calls.find_one({"id": sid}, {"_id": 0})
+
+
+@api.post("/special-calling/import")
+async def special_calling_import(body: SpecialImportInput, user: dict = Depends(require_admin),
+                                 x_company: Optional[str] = Header(None, alias="X-Company")):
+    """Load a call list (prepared outside the CRM). Rows whose first phone is already in
+    this list are skipped, so the same file can be loaded twice safely."""
+    company = _resolve_company(user, x_company)
+    _special_can(user, company)
+    who = await db.users.find_one({"id": body.assigned_to}, {"_id": 0, "id": 1, "name": 1})
+    if not who:
+        raise HTTPException(status_code=400, detail="assigned_to user not found")
+    name = body.list_name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="list_name is required")
+    old = await db.special_calls.find_one({"company": company, "list_name": name}, {"_id": 0, "list_id": 1})
+    list_id = (old or {}).get("list_id") or str(uuid.uuid4())
+    have = set()
+    async for r in db.special_calls.find({"list_id": list_id}, {"_id": 0, "phones": 1, "name": 1}):
+        have.add(((r.get("phones") or [""])[0], (r.get("name") or "").lower()))
+    now = iso(now_utc())
+    docs, skipped = [], 0
+    for i, r in enumerate(body.rows):
+        phones = []
+        for p in r.get("phones") or []:
+            n = normalize_phone_display(str(p))
+            if n and n not in phones:
+                phones.append(n)
+        nm = str(r.get("name") or "").strip()
+        if not nm:
+            skipped += 1
+            continue
+        key = (phones[0] if phones else "", nm.lower())
+        if key in have:
+            skipped += 1
+            continue
+        have.add(key)
+        docs.append({
+            "id": str(uuid.uuid4()), "company": company, "list_id": list_id, "list_name": name,
+            "list_note": body.note or "", "sr": int(r.get("sr") or i + 1), "name": nm[:200], "phones": phones,
+            "assigned_to": who["id"], "assigned_name": who.get("name"), "stage": "new", "stage_at": now,
+            "stuck_reason": "", "next_at": "", "remarks": [], "created_at": now, "last_update_at": None,
+            **{k: (str(r.get(k)).strip()[:1000] if r.get(k) not in (None, "") else "")
+               for k in ("priority", "segment", "pitch", "evidence", "area", "km", "email", "website",
+                         "contact", "address", "maps", "crm_note", "sample_sent")},
+        })
+    if docs:
+        await db.special_calls.insert_many(docs)
+        await db.special_calls.create_index([("company", 1), ("list_id", 1), ("sr", 1)])
+        await db.special_calls.create_index("id", unique=True)
+    return {"list_id": list_id, "added": len(docs), "skipped": skipped}
+
+
 class PromiseResolveInput(BaseModel):
     status: str            # "kept" | "dismissed"
     note: Optional[str] = ""
