@@ -17538,7 +17538,7 @@ def _special_effective(r: dict, calls: List[dict], conn: List[dict], today: str)
             r["next_at"], r["next_source"] = nx, "auto"
 
 
-_SPECIAL_AI_PROMPT = """You are the sales manager of an Indian B2B chemical supplier (pine oil and cleaning / paint raw materials). An executive is cold-calling a hand-picked company to win a first order. Below are the transcripts of the recorded calls with this ONE company (oldest first; speaker labels may be swapped) and the executive's own written remarks. Judge where the deal stands and exactly why there is no order yet.
+_SPECIAL_AI_PROMPT = """You are the sales manager of Fragvansh, an Indian B2B supplier whose main product is PINE OIL (22%, 32%, 42% grades). We stock very few other chemicals, so the goal of every call is a pine oil order; a customer who only wants some other chemical is not a real opportunity for us. An executive is cold-calling a hand-picked company to win a first pine oil order. Below are the transcripts of the recorded calls with this ONE company (oldest first; speaker labels may be swapped) and the executive's own written remarks. Judge where the deal stands and exactly why there is no order yet.
 
 Company: {name} | {segment} | {area}
 Our pitch for them: {pitch}
@@ -17559,7 +17559,7 @@ Return ONLY JSON:
  "next_date": "YYYY-MM-DD the customer asked to be called / when to follow up, or empty (today is {today})",
  "remark_matches": true/false/null (null when there is no executive remark; false when her remark leaves out or contradicts something important said on the call),
  "remark_gap": "if false: what her remark missed or got wrong, one sentence; else empty"}}
-Rules: 'talked' = spoke but no clear interest either way. 'lost' only if the customer clearly refused or it is a wrong number / not a buyer. 'won' only if the customer confirmed an order. Use only what is in the calls and remarks; do not invent."""
+Rules: judge interest in PINE OIL. If they only want a chemical other than pine oil, use stage "lost" with blocker "no_requirement" and say which chemical they asked for. 'talked' = spoke but no clear interest either way. 'lost' only if the customer clearly refused or it is a wrong number / not a buyer. 'won' only if the customer confirmed an order. Use only what is in the calls and remarks; do not invent."""
 
 
 async def _special_analyse(row: dict, extra: Optional[dict] = None) -> Optional[dict]:
