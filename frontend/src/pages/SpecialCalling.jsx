@@ -4,11 +4,12 @@ import { useAuth } from "@/context/AuthContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
-import { Target, Phone, WhatsappLogo, MapPin, Globe, CaretDown, CaretUp, MagnifyingGlass, Warning } from "@phosphor-icons/react";
+import { Target, Phone, WhatsappLogo, MapPin, Globe, CaretDown, CaretUp, MagnifyingGlass, Warning, Sparkle, ArrowsClockwise } from "@phosphor-icons/react";
 
-/* Special calling (Fragvansh): hand-picked call lists. Each company moves along a small
-   pipeline, every call gets a remark and a next date, and the report on top shows where
-   the orders are getting stuck. Calls made from the phone are counted by themselves. */
+/* Special calling (Fragvansh): hand-picked call lists. The status is worked out by the CRM:
+   from the phone's call log (called / connected) and from the AI reading the call recordings
+   (interested, quote sent, lost, and WHY there is no order yet). The executive only writes
+   her remark; the AI's view sits next to it so the two can be compared. */
 
 const STAGE = {
   new: { label: "Not called", cls: "bg-gray-100 text-gray-700 border-gray-300" },
@@ -35,9 +36,11 @@ const mins = (s) => (s >= 60 ? `${Math.round(s / 60)} min` : `${s || 0}s`);
 const inr = (n) => "₹" + Math.round(n || 0).toLocaleString("en-IN");
 const dayPlus = (n) => { const d = new Date(Date.now() + n * 86400000); return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); };
 
+const SRC = { manual: "set by hand", ai: "by AI from the call", calls: "from call log" };
+
 const VIEWS = [
   ["todo", "To do now"], ["new", "Not called"], ["open", "In progress"], ["hot", "Interested → Negotiation"],
-  ["won", "Won"], ["lost", "Lost"], ["all", "All"],
+  ["differs", "AI and remark differ"], ["won", "Won"], ["lost", "Lost"], ["all", "All"],
 ];
 
 export default function SpecialCalling() {
@@ -74,6 +77,7 @@ export default function SpecialCalling() {
     else if (view === "open") r = r.filter((x) => OPEN.includes(x.stage));
     else if (view === "hot") r = r.filter((x) => ["interested", "sample_sent", "quote_sent", "negotiation"].includes(x.stage));
     else if (view === "won" || view === "lost") r = r.filter((x) => x.stage === view);
+    else if (view === "differs") r = r.filter((x) => x.ai?.remark_matches === false);
     if (view === "todo") {
       const rank = (x) => (x.stage !== "new" && x.next_at && x.next_at <= today ? 0 : x.stage !== "new" ? 1 : 2);
       r = [...r].sort((a, b) => rank(a) - rank(b) || (a.next_at || "9").localeCompare(b.next_at || "9") || a.sr - b.sr);
@@ -84,22 +88,39 @@ export default function SpecialCalling() {
   const openRow = (r) => {
     if (open === r.id) { setOpen(null); return; }
     setOpen(r.id);
-    setDraft({ stage: r.stage || "new", stuck_reason: r.stuck_reason || "", next_at: r.next_at || "", remark: "", order_value: r.order_value || "", add_phone: "" });
+    setDraft({ fix: false, stage: r.stage || "new", stuck_reason: r.stuck_source === "ai" ? "" : (r.stuck_reason || ""), next_at: r.next_source === "auto" ? "" : (r.next_at || ""), remark: "", order_value: r.order_value || "", add_phone: "" });
+  };
+  const analyse = async (r) => {
+    setBusy(true);
+    try { await api.post(`/special-calling/${r.id}/analyse`); toast.success("AI read the calls again"); load(); }
+    catch (e) { toast.error(errMsg(e)); }
+    finally { setBusy(false); }
+  };
+  const backToAuto = async (r) => {
+    setBusy(true);
+    try { await api.post(`/special-calling/${r.id}/update`, { auto: true }); toast.success("Status is automatic again"); setOpen(null); load(); }
+    catch (e) { toast.error(errMsg(e)); }
+    finally { setBusy(false); }
   };
   const save = async (r) => {
-    const needsReason = ["lost", "negotiation", "quote_sent", "sample_sent", "interested", "talked"].includes(draft.stage);
-    if (draft.stage !== r.stage && !draft.remark.trim()) { toast.error("Write a remark: what did the customer say?"); return; }
-    if (draft.stage === "lost" && !draft.stuck_reason) { toast.error("Choose why it was lost"); return; }
-    if (OPEN.includes(draft.stage) && !draft.next_at) { toast.error("Choose the next call date"); return; }
+    const body = {};
+    if (draft.remark.trim()) body.remark = draft.remark;
+    if (draft.add_phone.trim()) body.add_phone = draft.add_phone.trim();
+    if (draft.next_at && draft.next_at !== r.next_at) body.next_at = draft.next_at;
+    if (draft.fix) {
+      if (draft.stage === "lost" && !draft.stuck_reason) { toast.error("Choose why it was lost"); return; }
+      body.stage = draft.stage;
+      body.stuck_reason = draft.stuck_reason;
+      if (draft.stage === "won" && draft.order_value !== "") body.order_value = Number(draft.order_value) || 0;
+    }
+    if (Object.keys(body).length === 0) { toast.error("Write a remark first"); return; }
     setBusy(true);
     try {
-      const body = { stage: draft.stage, stuck_reason: needsReason ? draft.stuck_reason : "", next_at: draft.next_at, remark: draft.remark };
-      if (draft.stage === "won" && draft.order_value !== "") body.order_value = Number(draft.order_value) || 0;
-      if (draft.add_phone.trim()) body.add_phone = draft.add_phone.trim();
       await api.post(`/special-calling/${r.id}/update`, body);
-      toast.success("Saved");
+      toast.success(body.remark ? "Saved. The AI will compare it with the call." : "Saved");
       setOpen(null);
       load();
+      if (body.remark) setTimeout(load, 20000);
     } catch (e) { toast.error(errMsg(e)); }
     finally { setBusy(false); }
   };
@@ -117,8 +138,8 @@ export default function SpecialCalling() {
           <div className="text-[10px] uppercase tracking-widest text-gray-500 font-bold flex items-center gap-1.5"><Target size={12} weight="bold" /> Fragvansh</div>
           <h1 className="font-chivo font-black text-2xl md:text-4xl">Special calling</h1>
           <p className="text-xs text-gray-600 mt-1 max-w-3xl">
-            Hand-picked companies to call. After every call, set what happened, write a remark and choose the next call date.
-            Calls made from the phone are counted automatically.
+            Hand-picked companies to call. Just call and write your remark. The status fills in by itself: from the phone's call log,
+            and from the AI listening to the recorded call, which also says why there is no order yet.
           </p>
         </div>
         {data.lists.length > 0 && (
@@ -197,11 +218,12 @@ export default function SpecialCalling() {
                   </div>
                 </div>
               </div>
-              {(rep.no_remark > 0 || rep.no_next_date > 0) && (
-                <div className="text-xs text-[#B00000] flex items-center gap-1.5">
+              {(rep.no_remark > 0 || rep.remark_differs > 0 || rep.no_recording > 0) && (
+                <div className="text-xs text-[#B00000] flex flex-wrap items-center gap-x-3 gap-y-1">
                   <Warning size={14} weight="bold" />
-                  {rep.no_remark > 0 && <span>{rep.no_remark} called but no remark written.</span>}
-                  {rep.no_next_date > 0 && <span>{rep.no_next_date} in progress without a next call date.</span>}
+                  {rep.no_remark > 0 && <span>{rep.no_remark} spoken to but no remark written.</span>}
+                  {rep.remark_differs > 0 && <button type="button" className="underline" onClick={() => setView("differs")}>{rep.remark_differs} where the AI heard something different from her remark.</button>}
+                  {rep.no_recording > 0 && <span>{rep.no_recording} spoken to but the call has no recording, so the AI could not check it.</span>}
                 </div>
               )}
             </div>
@@ -242,9 +264,11 @@ export default function SpecialCalling() {
                       {r.priority && <span className="ml-2 text-[10px] uppercase tracking-wider font-bold text-[#7C3AED]">{r.priority.split(" ")[0]}</span>}
                       <span className="block text-xs text-gray-500 truncate">{[r.segment, r.area, r.contact].filter(Boolean).join(" · ")}</span>
                       {last && <span className="block text-xs text-gray-700 mt-0.5 truncate">“{last.text}” <span className="text-gray-400">- {last.by_name}, {fmtAt(last.at)}</span></span>}
+                      {r.ai?.why && <span className="block text-xs text-[#7C3AED] mt-0.5 truncate"><Sparkle size={11} weight="fill" className="inline mr-1" />{r.ai.why}</span>}
                     </span>
                     <span className="flex flex-wrap items-center gap-1.5 text-[11px]">
                       {r.calls > 0 && <span className="text-gray-600 font-mono">{r.calls} call{r.calls === 1 ? "" : "s"}{r.calls_connected ? ` · ${mins(r.talk_seconds)}` : " · no pickup"}</span>}
+                      {r.ai?.remark_matches === false && <span className="border border-[#B00000] text-[#B00000] px-1.5 py-0.5 font-bold">Remark differs</span>}
                       {r.stuck_reason && <span className="border border-gray-300 px-1.5 py-0.5 text-gray-700">{STUCK[r.stuck_reason]}</span>}
                       {OPEN.includes(r.stage) && r.next_at && <span className={`px-1.5 py-0.5 border ${overdue ? "border-[#B00000] text-[#B00000] font-bold" : "border-gray-300 text-gray-700"}`}>{overdue ? "Overdue " : "Next "}{fmtDay(r.next_at)}</span>}
                       <span className={`border px-2 py-0.5 font-bold uppercase tracking-wider ${st.cls}`}>{st.label}</span>
@@ -274,27 +298,69 @@ export default function SpecialCalling() {
                         </div>
                       </div>
 
-                      {r.last_ai?.summary && (
-                        <div className="text-xs border-l-4 border-[#7C3AED] bg-[#F5F3FF] p-2">
-                          <div className="text-[10px] uppercase tracking-widest text-[#7C3AED] font-bold mb-0.5">AI notes from the last recorded call</div>
-                          {r.last_ai.summary}{r.last_ai.next_step ? <div className="mt-1"><b>Next:</b> {r.last_ai.next_step}</div> : null}
+                      <div className="text-xs text-gray-600">
+                        Status: <b>{st.label}</b> <span className="text-gray-400">({SRC[r.stage_source] || "automatic"})</span>
+                        {r.calls > 0 ? <> · {r.calls} call{r.calls === 1 ? "" : "s"}, {r.calls_connected} connected, {mins(r.talk_seconds)} talk · last {fmtAt(r.last_call_at)}</> : " · not called yet"}
+                        {r.next_at && OPEN.includes(r.stage) ? <> · next call {fmtDay(r.next_at)}{r.next_source === "auto" ? " (set automatically)" : ""}</> : null}
+                      </div>
+
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-2">
+                        <div className="text-xs border-l-4 border-[#7C3AED] bg-[#F5F3FF] p-2 space-y-1" data-testid="special-ai">
+                          <div className="flex items-center justify-between">
+                            <div className="text-[10px] uppercase tracking-widest text-[#7C3AED] font-bold flex items-center gap-1"><Sparkle size={11} weight="fill" /> What the AI heard{r.ai ? ` (${r.ai.calls} recorded call${r.ai.calls === 1 ? "" : "s"})` : ""}</div>
+                            {(r.ai || r.last_ai) && <button type="button" disabled={busy} onClick={() => analyse(r)} title="Read the calls again" className="text-[#7C3AED] disabled:opacity-40"><ArrowsClockwise size={13} /></button>}
+                          </div>
+                          {r.ai ? (
+                            <>
+                              <div><b>Why no order yet:</b> {r.ai.why || "-"}</div>
+                              {r.ai.wants && <div><b>Customer wants:</b> {r.ai.wants}</div>}
+                              {r.ai.blocker && <div><b>Stuck on:</b> {STUCK[r.ai.blocker]}</div>}
+                              {r.ai.mistake && <div><b>What we missed on the call:</b> {r.ai.mistake}</div>}
+                              {r.ai.next_action && <div><b>Do next:</b> {r.ai.next_action}</div>}
+                              <div className="text-[10px] text-gray-500">AI status: {STAGE[r.ai.stage]?.label} · read {fmtAt(r.ai.at)}</div>
+                            </>
+                          ) : r.last_ai?.summary ? (
+                            <div>{r.last_ai.summary}</div>
+                          ) : (
+                            <div className="text-gray-500">{r.calls_connected ? "The call has no recording yet, so there is nothing for the AI to read." : "Nothing yet. It fills in after the first recorded call."}</div>
+                          )}
                         </div>
-                      )}
+                        <div className="text-xs border-l-4 border-gray-400 bg-gray-50 p-2 space-y-1">
+                          <div className="text-[10px] uppercase tracking-widest text-gray-600 font-bold">Her remark</div>
+                          {last ? <><div className="whitespace-pre-wrap">{last.text}</div><div className="text-[10px] text-gray-500">{last.by_name} · {fmtAt(last.at)}</div></> : <div className="text-gray-500">No remark written yet.</div>}
+                          {r.ai?.remark_matches === false && <div className="text-[#B00000]"><b>Differs from the call:</b> {r.ai.remark_gap}</div>}
+                          {r.ai?.remark_matches === true && <div className="text-[#0A7A35]">Matches what was said on the call.</div>}
+                        </div>
+                      </div>
 
                       <div>
-                        <div className="text-[10px] uppercase tracking-widest text-gray-500 font-bold mb-1">What happened</div>
+                        <div className="text-[10px] uppercase tracking-widest text-gray-500 font-bold mb-1">Remark</div>
+                        <textarea rows={2} value={draft.remark} onChange={(e) => setDraft((d) => ({ ...d, remark: e.target.value }))}
+                          placeholder="What did the customer say? Who did you speak to, quantity, current supplier and rate, what they asked for."
+                          className="w-full border border-gray-300 px-2 py-1.5 text-sm" data-testid="special-remark" />
+                      </div>
+
+                      <div>
+                        <div className="flex flex-wrap items-center gap-3 text-xs">
+                          <label className="flex items-center gap-1.5"><input type="checkbox" checked={!!draft.fix} onChange={(e) => setDraft((d) => ({ ...d, fix: e.target.checked }))} data-testid="special-fix" /> The status is wrong, I want to set it myself</label>
+                          {r.stage_source === "manual" && <button type="button" disabled={busy} onClick={() => backToAuto(r)} className="underline text-[#7C3AED]">Back to automatic</button>}
+                        </div>
+                      </div>
+                      {draft.fix && (
+                      <div>
                         <div className="flex flex-wrap gap-1.5">
                           {Object.keys(STAGE).filter((s) => s !== "new").map((s) => (
-                            <button key={s} type="button" onClick={() => setDraft((d) => ({ ...d, stage: s, next_at: OPEN.includes(s) ? (d.next_at || dayPlus(s === "no_answer" ? 1 : 2)) : "" }))}
+                            <button key={s} type="button" onClick={() => setDraft((d) => ({ ...d, stage: s }))}
                               className={`border px-2.5 py-1.5 text-[11px] font-bold uppercase tracking-wider ${draft.stage === s ? STAGE[s].cls + " ring-2 ring-gray-900" : "border-gray-300 text-gray-600 bg-white"}`} data-testid={`special-stage-${s}`}>
                               {STAGE[s].label}
                             </button>
                           ))}
                         </div>
                       </div>
+                      )}
 
                       <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
-                        {["talked", "interested", "sample_sent", "quote_sent", "negotiation", "lost"].includes(draft.stage) && (
+                        {draft.fix && ["talked", "interested", "sample_sent", "quote_sent", "negotiation", "lost"].includes(draft.stage) && (
                           <label className="text-xs">
                             <span className="block text-[10px] uppercase tracking-widest text-gray-500 font-bold mb-1">{draft.stage === "lost" ? "Why lost" : "What is stopping the order"}</span>
                             <select value={draft.stuck_reason} onChange={(e) => setDraft((d) => ({ ...d, stuck_reason: e.target.value }))} className="w-full border border-gray-300 px-2 py-1.5 bg-white" data-testid="special-stuck">
@@ -303,13 +369,13 @@ export default function SpecialCalling() {
                             </select>
                           </label>
                         )}
-                        {OPEN.includes(draft.stage) && (
+                        {(
                           <label className="text-xs">
-                            <span className="block text-[10px] uppercase tracking-widest text-gray-500 font-bold mb-1">Next call date</span>
+                            <span className="block text-[10px] uppercase tracking-widest text-gray-500 font-bold mb-1">Next call date (optional)</span>
                             <input type="date" min={today} value={draft.next_at} onChange={(e) => setDraft((d) => ({ ...d, next_at: e.target.value }))} className="w-full border border-gray-300 px-2 py-1.5 bg-white" data-testid="special-next" />
                           </label>
                         )}
-                        {draft.stage === "won" && (
+                        {draft.fix && draft.stage === "won" && (
                           <label className="text-xs">
                             <span className="block text-[10px] uppercase tracking-widest text-gray-500 font-bold mb-1">Order value (₹)</span>
                             <input type="number" min="0" value={draft.order_value} onChange={(e) => setDraft((d) => ({ ...d, order_value: e.target.value }))} className="w-full border border-gray-300 px-2 py-1.5 bg-white" />
@@ -321,15 +387,9 @@ export default function SpecialCalling() {
                         </label>
                       </div>
 
-                      <div>
-                        <div className="text-[10px] uppercase tracking-widest text-gray-500 font-bold mb-1">Remark</div>
-                        <textarea rows={2} value={draft.remark} onChange={(e) => setDraft((d) => ({ ...d, remark: e.target.value }))}
-                          placeholder="What did the customer say? Who did you speak to, quantity, current supplier and rate, what they asked for."
-                          className="w-full border border-gray-300 px-2 py-1.5 text-sm" data-testid="special-remark" />
-                        <div className="mt-2 flex items-center gap-2">
-                          <button type="button" disabled={busy} onClick={() => save(r)} className="bg-[#7C3AED] text-white px-4 py-2 text-xs font-bold uppercase tracking-wider disabled:opacity-50" data-testid="special-save">Save</button>
-                          <button type="button" onClick={() => setOpen(null)} className="text-xs underline text-gray-500">Close</button>
-                        </div>
+                      <div className="flex items-center gap-2">
+                        <button type="button" disabled={busy} onClick={() => save(r)} className="bg-[#7C3AED] text-white px-4 py-2 text-xs font-bold uppercase tracking-wider disabled:opacity-50" data-testid="special-save">Save</button>
+                        <button type="button" onClick={() => setOpen(null)} className="text-xs underline text-gray-500">Close</button>
                       </div>
 
                       {(r.remarks || []).length > 0 && (

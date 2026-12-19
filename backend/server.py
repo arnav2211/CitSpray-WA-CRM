@@ -17019,6 +17019,10 @@ async def _process_one_call_recording() -> bool:
             await _winback_from_ai(ai, lead, doc, call)
         except Exception as e:
             logger.warning(f"call-ai win-back fill failed: {e}")
+        try:
+            await _special_from_ai(ai, doc)
+        except Exception as e:
+            logger.warning(f"call-ai special calling view failed: {e}")
     if is_internal:
         pass
     elif call:
@@ -17479,6 +17483,7 @@ class SpecialUpdateInput(BaseModel):
     order_value: Optional[float] = None
     contact: Optional[str] = None
     add_phone: Optional[str] = None
+    auto: Optional[bool] = None          # True = drop the hand-set status, follow calls + AI again
 
 
 class SpecialImportInput(BaseModel):
@@ -17503,6 +17508,126 @@ def _special_can(user: dict, company: str):
         raise HTTPException(status_code=404, detail="Special calling is only for Fragvansh")
     if user.get("role") == "data_entry":
         raise HTTPException(status_code=403, detail="Not allowed")
+
+
+def _special_effective(r: dict, calls: List[dict], conn: List[dict], today: str) -> None:
+    """Status is worked out, not typed: a hand-set status wins; otherwise what the AI heard on
+    the recorded calls; otherwise whether the phone calls connected at all."""
+    ai = r.get("ai") or {}
+    if r.get("stage_manual") and r.get("stage") in SPECIAL_STAGES:
+        src, since = "manual", r.get("stage_at")
+    elif ai.get("stage") in SPECIAL_STAGES:
+        r["stage"], src, since = ai["stage"], "ai", ai.get("stage_since") or ai.get("at")
+    elif conn:
+        r["stage"], src, since = "talked", "calls", conn[-1].get("call_start_at")
+    elif calls:
+        r["stage"], src, since = "no_answer", "calls", calls[-1].get("call_start_at")
+    else:
+        r["stage"], src, since = "new", "calls", r.get("created_at")
+    r["stage_source"], r["stage_since"] = src, since
+    if not r.get("stuck_reason") and ai.get("blocker") in SPECIAL_STUCK and r["stage"] not in ("new", "no_answer", "won"):
+        r["stuck_reason"], r["stuck_source"] = ai["blocker"], "ai"
+    if r["stage"] in SPECIAL_OPEN and not r.get("next_at"):
+        nx = ai.get("next_date") or ""
+        last = _iso_to_ist_day(calls[0].get("call_start_at")) if calls else ""
+        if (not nx or nx < last) and last:
+            # nothing agreed: try again the next day after a miss, in 3 days after a talk
+            d = datetime.strptime(last, "%Y-%m-%d") + timedelta(days=1 if r["stage"] == "no_answer" else 3)
+            nx = d.strftime("%Y-%m-%d")
+        if nx:
+            r["next_at"], r["next_source"] = nx, "auto"
+
+
+_SPECIAL_AI_PROMPT = """You are the sales manager of an Indian B2B chemical supplier (pine oil and cleaning / paint raw materials). An executive is cold-calling a hand-picked company to win a first order. Below are the transcripts of the recorded calls with this ONE company (oldest first; speaker labels may be swapped) and the executive's own written remarks. Judge where the deal stands and exactly why there is no order yet.
+
+Company: {name} | {segment} | {area}
+Our pitch for them: {pitch}
+
+RECORDED CALLS
+{calls}
+
+EXECUTIVE'S REMARKS
+{remarks}
+
+Return ONLY JSON:
+{{"stage": one of ["talked","call_later","interested","sample_sent","quote_sent","negotiation","won","lost"],
+ "blocker": one of ["","price_high","has_supplier","no_requirement","small_qty","wants_sample","wants_credit","owner_not_available","quality_doubt","transport","not_reachable","wrong_number","other"],
+ "why_no_order": "1-2 plain sentences: the real reason there is no order yet, in the customer's terms (quote the rate / quantity / supplier they mentioned)",
+ "customer_wants": "what the customer asked for or needs next (lower rate, sample, COA, credit, smaller pack...) or empty",
+ "our_mistake": "what the executive did wrong or missed on the call that cost us, or empty if nothing",
+ "next_action": "the one next thing to do to move this to an order",
+ "next_date": "YYYY-MM-DD the customer asked to be called / when to follow up, or empty (today is {today})",
+ "remark_matches": true/false/null (null when there is no executive remark; false when her remark leaves out or contradicts something important said on the call),
+ "remark_gap": "if false: what her remark missed or got wrong, one sentence; else empty"}}
+Rules: 'talked' = spoke but no clear interest either way. 'lost' only if the customer clearly refused or it is a wrong number / not a buyer. 'won' only if the customer confirmed an order. Use only what is in the calls and remarks; do not invent."""
+
+
+async def _special_analyse(row: dict, extra: Optional[dict] = None) -> Optional[dict]:
+    """Read every recorded call with this company (plus `extra`, a summary that is not saved on
+    its call log yet) and the executive's remarks; store the AI's view on the row."""
+    forms = _special_phone_forms(row.get("phones") or [])
+    blocks: List[str] = []
+    seen = set()
+    last_at = ""
+    if forms:
+        async for c in db.call_logs.find(
+                {"phone": {"$in": forms}, "call_start_at": {"$gte": (row.get("created_at") or "")[:10]},
+                 "ai_summary.transcript": {"$exists": True}},
+                {"_id": 0, "call_start_at": 1, "duration_seconds": 1, "direction": 1, "by_user_name": 1,
+                 "ai_summary": 1}).sort("call_start_at", -1).limit(8):
+            a = c.get("ai_summary") or {}
+            seen.add(a.get("recording_id"))
+            last_at = max(last_at, c.get("call_start_at") or "")
+            blocks.append((c.get("call_start_at") or "", f"[{_iso_to_ist_day(c.get('call_start_at'))} · {c.get('direction')} · {int(c.get('duration_seconds') or 0)}s · {c.get('by_user_name')}]\nSummary: {a.get('summary')}\nPrice discussed: {a.get('price_discussed')}\nTranscript:\n{str(a.get('transcript') or '')[:6000]}"))
+    if extra and extra.get("recording_id") not in seen and extra.get("transcript"):
+        last_at = max(last_at, extra.get("at") or "")
+        blocks.append((extra.get("at") or "", f"[latest call · {int(extra.get('recording_seconds') or 0)}s]\nSummary: {extra.get('summary')}\nPrice discussed: {extra.get('price_discussed')}\nTranscript:\n{str(extra.get('transcript') or '')[:6000]}"))
+    if not blocks:
+        return None
+    blocks.sort(key=lambda b: b[0])
+    remarks = "\n".join(f"- {_iso_to_ist_day(m.get('at'))} {m.get('by_name')}: {m.get('text')}" for m in (row.get("remarks") or [])[-8:]) or "(none written)"
+    today = datetime.now(_SPECIAL_IST).strftime("%Y-%m-%d")
+    prompt = _SPECIAL_AI_PROMPT.format(name=row.get("name"), segment=row.get("segment") or "", area=row.get("area") or "",
+                                       pitch=row.get("pitch") or "", calls="\n\n".join(b[1] for b in blocks),
+                                       remarks=remarks, today=today)
+    raw = await _gemini_generate(prompt, temperature=0.1, max_output_tokens=1200, json_mode=True, per_model_timeout=25.0)
+    j = _ai_json(raw)
+    if not isinstance(j, dict) or j.get("stage") not in SPECIAL_STAGES:
+        return None
+    nd = str(j.get("next_date") or "")
+    prev = row.get("ai") or {}
+    now = iso(now_utc())
+    ai = {
+        "stage": j["stage"], "blocker": j.get("blocker") if j.get("blocker") in SPECIAL_STUCK else "",
+        "why": str(j.get("why_no_order") or "")[:600], "wants": str(j.get("customer_wants") or "")[:400],
+        "mistake": str(j.get("our_mistake") or "")[:400], "next_action": str(j.get("next_action") or "")[:400],
+        "next_date": nd if re.fullmatch(r"\d{4}-\d{2}-\d{2}", nd) and nd >= today else "",
+        "remark_matches": j.get("remark_matches") if isinstance(j.get("remark_matches"), bool) else None,
+        "remark_gap": str(j.get("remark_gap") or "")[:400], "calls": len(blocks), "last_call_at": last_at, "at": now,
+        "stage_since": prev.get("stage_since") if prev.get("stage") == j["stage"] and prev.get("stage_since") else now,
+    }
+    await db.special_calls.update_one({"id": row["id"]}, {"$set": {"ai": ai}})
+    return ai
+
+
+async def _special_from_ai(ai: dict, doc: dict):
+    """Hook: a call recording just got its AI summary. If the number is on a special calling
+    list, refresh that company's AI view."""
+    t = re.sub(r"\D+", "", doc.get("phone") or "")[-10:]
+    if len(t) < 10:
+        return
+    row = await db.special_calls.find_one({"phones": {"$in": [t, "0" + t]}}, {"_id": 0})
+    if row:
+        await _special_analyse(row, extra=ai)
+
+
+async def _special_analyse_safe(sid: str):
+    try:
+        row = await db.special_calls.find_one({"id": sid}, {"_id": 0})
+        if row:
+            await _special_analyse(row)
+    except Exception as e:
+        logger.warning(f"special calling AI view failed: {e}")
 
 
 @api.get("/special-calling")
@@ -17549,7 +17674,7 @@ async def special_calling_list(list_id: Optional[str] = None, user: dict = Depen
     stuck: Dict[str, int] = {}
     aging: List[dict] = []
     rep = {"total": len(rows), "called": 0, "connected": 0, "calls": 0, "talk_seconds": 0, "not_called": 0,
-           "due_today": 0, "overdue": 0, "no_next_date": 0, "no_remark": 0, "won_value": 0.0, "updated_today": 0}
+           "due_today": 0, "overdue": 0, "no_next_date": 0, "no_remark": 0, "won_value": 0.0, "updated_today": 0, "remark_differs": 0, "no_recording": 0}
     for r in rows:
         calls: List[dict] = []
         for p in r.get("phones") or []:
@@ -17563,7 +17688,12 @@ async def special_calling_list(list_id: Optional[str] = None, user: dict = Depen
         r["last_call_at"] = calls[0].get("call_start_at") if calls else None
         ai = next((c.get("ai_summary") for c in calls if (c.get("ai_summary") or {}).get("summary")), None)
         r["last_ai"] = ai
-        stage = r.get("stage") or "new"
+        _special_effective(r, calls, conn, today)
+        stage = r["stage"]
+        if (r.get("ai") or {}).get("remark_matches") is False:
+            rep["remark_differs"] += 1
+        if conn and not ai:
+            rep["no_recording"] += 1
         funnel[stage] = funnel.get(stage, 0) + 1
         rep["calls"] += len(calls)
         rep["talk_seconds"] += r["talk_seconds"]
@@ -17588,14 +17718,14 @@ async def special_calling_list(list_id: Optional[str] = None, user: dict = Depen
             elif nx == today:
                 rep["due_today"] += 1
             try:
-                days = (now - datetime.fromisoformat((r.get("stage_at") or r.get("created_at")).replace("Z", "+00:00"))).days
+                days = (now - datetime.fromisoformat((r.get("stage_since") or r.get("created_at")).replace("Z", "+00:00"))).days
             except Exception:
                 days = 0
             r["days_in_stage"] = days
             if stage in ("interested", "sample_sent", "quote_sent", "negotiation") and days >= 3:
                 aging.append({"id": r["id"], "name": r.get("name"), "stage": stage, "days": days,
                               "stuck_reason": r.get("stuck_reason"), "next_at": nx})
-        if calls and not (r.get("remarks") or []):
+        if conn and not (r.get("remarks") or []):
             rep["no_remark"] += 1
     aging.sort(key=lambda a: -a["days"])
     rep.update({"funnel": funnel, "stuck": stuck, "aging": aging[:30], "today": today})
@@ -17624,11 +17754,14 @@ async def special_calling_update(sid: str, body: SpecialUpdateInput, user: dict 
     sets: Dict[str, Any] = {"last_update_at": now, "last_update_by": user.get("name")}
     push: Dict[str, Any] = {}
     stage = row.get("stage") or "new"
-    if body.stage is not None:
+    if body.auto:
+        sets.update({"stage_manual": False, "stage": "new", "stage_at": now, "stuck_reason": ""})
+        stage = "new"
+    elif body.stage is not None:
         if body.stage not in SPECIAL_STAGES:
             raise HTTPException(status_code=400, detail="Unknown stage")
-        if body.stage != stage:
-            sets["stage"], sets["stage_at"] = body.stage, now
+        if body.stage != stage or not row.get("stage_manual"):
+            sets["stage"], sets["stage_at"], sets["stage_manual"] = body.stage, now, True
             stage = body.stage
             if stage in ("won", "lost", "new"):
                 sets["next_at"] = ""
@@ -17639,7 +17772,7 @@ async def special_calling_update(sid: str, body: SpecialUpdateInput, user: dict 
     if body.next_at is not None:
         if body.next_at and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", body.next_at):
             raise HTTPException(status_code=400, detail="next_at must be YYYY-MM-DD")
-        if stage not in ("won", "lost"):
+        if not (row.get("stage_manual") or sets.get("stage_manual")) or stage not in ("won", "lost"):
             sets["next_at"] = body.next_at
     if body.order_value is not None:
         sets["order_value"] = max(0.0, float(body.order_value))
@@ -17659,14 +17792,33 @@ async def special_calling_update(sid: str, body: SpecialUpdateInput, user: dict 
     if push:
         upd["$push"] = push
     await db.special_calls.update_one({"id": sid}, upd)
+    if text:
+        # her remark is new evidence: let the AI compare it with what was said on the calls
+        asyncio.create_task(_special_analyse_safe(sid))
     return await db.special_calls.find_one({"id": sid}, {"_id": 0})
+
+
+@api.post("/special-calling/{sid}/analyse")
+async def special_calling_analyse(sid: str, user: dict = Depends(get_current_user),
+                                  x_company: Optional[str] = Header(None, alias="X-Company")):
+    company = _resolve_company(user, x_company)
+    _special_can(user, company)
+    row = await db.special_calls.find_one({"id": sid, "company": company}, {"_id": 0})
+    if not row:
+        raise HTTPException(status_code=404, detail="Not found")
+    if user["role"] != "admin" and row.get("assigned_to") != user["id"]:
+        raise HTTPException(status_code=403, detail="Not your list")
+    ai = await _special_analyse(row)
+    if not ai:
+        raise HTTPException(status_code=400, detail="No recorded call with this company yet")
+    return ai
 
 
 @api.post("/special-calling/import")
 async def special_calling_import(body: SpecialImportInput, user: dict = Depends(require_admin),
                                  x_company: Optional[str] = Header(None, alias="X-Company")):
-    """Load a call list (prepared outside the CRM). Rows whose first phone is already in
-    this list are skipped, so the same file can be loaded twice safely."""
+    """Load a call list (prepared outside the CRM). A company already in the list (same name)
+    gets its details refreshed and keeps its calls, remarks and status; new ones are added."""
     company = _resolve_company(user, x_company)
     _special_can(user, company)
     who = await db.users.find_one({"id": body.assigned_to}, {"_id": 0, "id": 1, "name": 1})
@@ -17677,40 +17829,50 @@ async def special_calling_import(body: SpecialImportInput, user: dict = Depends(
         raise HTTPException(status_code=400, detail="list_name is required")
     old = await db.special_calls.find_one({"company": company, "list_name": name}, {"_id": 0, "list_id": 1})
     list_id = (old or {}).get("list_id") or str(uuid.uuid4())
-    have = set()
-    async for r in db.special_calls.find({"list_id": list_id}, {"_id": 0, "phones": 1, "name": 1}):
-        have.add(((r.get("phones") or [""])[0], (r.get("name") or "").lower()))
+    key = lambda n: re.sub(r"[^a-z0-9]+", "", (n or "").lower())
+    have: Dict[str, dict] = {}
+    async for r in db.special_calls.find({"list_id": list_id}, {"_id": 0, "id": 1, "phones": 1, "name": 1}):
+        have[key(r.get("name"))] = r
     now = iso(now_utc())
-    docs, skipped = [], 0
+    fields = ("priority", "segment", "pitch", "evidence", "area", "km", "email", "website",
+              "contact", "address", "maps", "crm_note", "sample_sent")
+    docs, skipped, updated = [], 0, 0
     for i, r in enumerate(body.rows):
         phones = []
         for p in r.get("phones") or []:
             n = normalize_phone_display(str(p))
+            if len(n) == 10 and n[0] in "12345":
+                n = "0" + n          # landline: keep the STD zero so it can be dialled
             if n and n not in phones:
                 phones.append(n)
         nm = str(r.get("name") or "").strip()
         if not nm:
             skipped += 1
             continue
-        key = (phones[0] if phones else "", nm.lower())
-        if key in have:
-            skipped += 1
+        info = {k: (str(r.get(k)).strip()[:1000] if r.get(k) not in (None, "") else "") for k in fields}
+        old = have.get(key(nm))
+        if old:
+            # known company: refresh the details, keep its calls, remarks and status
+            ph = phones + [p for p in (old.get("phones") or []) if p not in phones]
+            await db.special_calls.update_one({"id": old["id"]}, {"$set": {
+                **{k: v for k, v in info.items() if v}, "phones": ph, "sr": int(r.get("sr") or i + 1),
+                "list_note": body.note or ""}})
+            updated += 1
             continue
-        have.add(key)
-        docs.append({
+        doc = {
             "id": str(uuid.uuid4()), "company": company, "list_id": list_id, "list_name": name,
             "list_note": body.note or "", "sr": int(r.get("sr") or i + 1), "name": nm[:200], "phones": phones,
             "assigned_to": who["id"], "assigned_name": who.get("name"), "stage": "new", "stage_at": now,
-            "stuck_reason": "", "next_at": "", "remarks": [], "created_at": now, "last_update_at": None,
-            **{k: (str(r.get(k)).strip()[:1000] if r.get(k) not in (None, "") else "")
-               for k in ("priority", "segment", "pitch", "evidence", "area", "km", "email", "website",
-                         "contact", "address", "maps", "crm_note", "sample_sent")},
-        })
+            "stuck_reason": "", "next_at": "", "remarks": [], "created_at": now, "last_update_at": None, **info,
+        }
+        have[key(nm)] = doc
+        docs.append(doc)
     if docs:
         await db.special_calls.insert_many(docs)
-        await db.special_calls.create_index([("company", 1), ("list_id", 1), ("sr", 1)])
-        await db.special_calls.create_index("id", unique=True)
-    return {"list_id": list_id, "added": len(docs), "skipped": skipped}
+    await db.special_calls.create_index([("company", 1), ("list_id", 1), ("sr", 1)])
+    await db.special_calls.create_index("id", unique=True)
+    await db.special_calls.create_index("phones")
+    return {"list_id": list_id, "added": len(docs), "updated": updated, "skipped": skipped}
 
 
 class PromiseResolveInput(BaseModel):
