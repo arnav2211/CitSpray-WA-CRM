@@ -16410,6 +16410,9 @@ class PhoneStatusInput(BaseModel):
     last_error: Optional[str] = None
     recorder_folders: Optional[List[str]] = None
     pending_delete: Optional[int] = None
+    # app 2.3.3+: calls with no recording found - the files near each and why they were skipped
+    unmatched: Optional[List[Dict[str, Any]]] = None
+    newest_files: Optional[List[Dict[str, Any]]] = None
 
 
 @api.post("/calls/phone-status")
@@ -16421,6 +16424,14 @@ async def report_phone_status(body: PhoneStatusInput, user: dict = Depends(get_c
     elif "last_found_at" in doc:
         doc["last_found_at"] = None
     doc.update({"user_id": user["id"], "user_name": user.get("name"), "updated_at": iso(now_utc())})
+    # runs with nothing unpaired must not wipe the last diagnostics
+    if doc.get("unmatched"):
+        doc["unmatched"] = doc["unmatched"][:8]
+        doc["unmatched_at"] = doc["updated_at"]
+    else:
+        doc.pop("unmatched", None)
+    if not doc.get("newest_files"):
+        doc.pop("newest_files", None)
     # one record per PHONE (people often have two)
     await db.phone_status.update_one({"user_id": user["id"], "device": body.device or ""}, {"$set": doc}, upsert=True)
     return {"ok": True}

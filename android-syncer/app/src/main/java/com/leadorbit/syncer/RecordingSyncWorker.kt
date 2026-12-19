@@ -135,6 +135,8 @@ class RecordingSyncWorker(context: Context, params: WorkerParameters) : Coroutin
     private var uploaded = 0
     private var notFound = 0
     private var lastError = ""
+    // 2.3.3: for calls whose recording was not found - which files were near it and why each was skipped
+    private val unmatched = JSONArray()
 
     override suspend fun doWork(): Result {
         val token = prefs.getString("auth_token", null) ?: return Result.success()
@@ -174,7 +176,11 @@ class RecordingSyncWorker(context: Context, params: WorkerParameters) : Coroutin
             if (now < end + 15_000L) continue                       // recorder may still be writing
             scanned++
             val rec = findRecording(call)
-            if (rec == null) { notFound++; continue }                // try again next run (until 72 h old)
+            if (rec == null) {                                       // try again next run (until 72 h old)
+                notFound++
+                if (unmatched.length() < 6) try { unmatched.put(describeUnmatched(call)) } catch (_: Exception) { }
+                continue
+            }
             found++
             if (!health.has("last_found_at") || health.optLong("last_found_at") < end) health.put("last_found_at", end)
             val res = upload(token, call, rec)
@@ -416,6 +422,88 @@ class RecordingSyncWorker(context: Context, params: WorkerParameters) : Coroutin
     }
 
     /** Where this phone's recorder saves (folders with call-like audio from the last 7 days). */
+    /** Diagnostics for one call with no recording: every audio file saved around the call
+     *  (MediaStore + the recorder folders on disk) and the first rule that turned it down. */
+    private fun describeUnmatched(call: CallEntry): JSONObject {
+        val startS = call.date / 1000
+        val endS = (call.date + call.duration * 1000L) / 1000
+        val tail = digitsTail(call.number)
+        val wantMs = call.duration * 1000L
+        val files = JSONArray()
+        try {
+            val cols = arrayOf(MediaStore.Audio.Media.DISPLAY_NAME, MediaStore.Audio.Media.DATA, MediaStore.Audio.Media.DURATION,
+                MediaStore.Audio.Media.SIZE, MediaStore.Audio.Media.DATE_ADDED, MediaStore.Audio.Media.DATE_MODIFIED)
+            val sel = "(${MediaStore.Audio.Media.DATE_ADDED} BETWEEN ? AND ?) OR (${MediaStore.Audio.Media.DATE_MODIFIED} BETWEEN ? AND ?)"
+            val a = (startS - 300).toString(); val b = (endS + 1800).toString()
+            applicationContext.contentResolver.query(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, cols, sel, arrayOf(a, b, a, b), null)?.use { c ->
+                while (c.moveToNext() && files.length() < 6) {
+                    val name = c.getString(0) ?: ""
+                    val data = c.getString(1) ?: ""
+                    val dur = c.getLong(2)
+                    val where = "$data/$name".lowercase()
+                    if (where.contains("whatsapp") || where.contains("com.leadorbit")) continue
+                    val hasNumber = tail.length >= 6 && name.filter { it.isDigit() }.contains(tail)
+                    val nt = nameTime(name, tail)
+                    val diff = if (dur > 0) Math.abs(dur - wantMs) else if (hasNumber) 0L else 60_000L
+                    val why = when {
+                        c.getLong(3) <= 0 -> "empty"
+                        !(where.contains("call") || where.contains("record")) && !hasNumber -> "not_a_call_folder"
+                        usedFiles.contains(name) -> "already_sent"
+                        !nameTimeFits(name, tail, startS, endS) -> "name_time_off"
+                        c.getLong(4) > endS + 900 && c.getLong(5) > endS + 900 -> "indexed_late"
+                        c.getLong(4) < startS - 10 && c.getLong(5) < startS - 10 -> "older_than_call"
+                        diff > maxOf(8_000L, wantMs * 15 / 100) && !hasNumber -> "length_differs"
+                        else -> "ok"
+                    }
+                    files.put(JSONObject().put("src", "ms").put("name", name.take(90)).put("dir", (File(data).parent ?: "").takeLast(40))
+                        .put("dur_ms", dur).put("size", c.getLong(3)).put("added_vs_start", c.getLong(4) - startS)
+                        .put("mod_vs_end", c.getLong(5) - endS).put("has_number", hasNumber)
+                        .put("name_time_vs_start", if (nt == null) JSONObject.NULL else nt - startS).put("why", why))
+                }
+            }
+        } catch (e: Exception) { files.put(JSONObject().put("src", "ms").put("error", e.message ?: "")) }
+        try {
+            if (canDeleteOthersFiles(applicationContext)) {
+                val root = Environment.getExternalStorageDirectory()
+                var n = 0
+                for (dir in KNOWN_DIRS.map { File(root, it) } + cubeDirs(root)) {
+                    for (f in filesUnder(dir, 3)) {
+                        val lm = f.lastModified() / 1000
+                        if (lm < startS - 300 || lm > endS + 1800 || n >= 6) continue
+                        n++
+                        val nt = nameTime(f.name, tail)
+                        files.put(JSONObject().put("src", "disk").put("name", f.name.take(90)).put("dir", dir.name).put("size", f.length())
+                            .put("mod_vs_end", lm - endS).put("used", usedFiles.contains(f.name))
+                            .put("name_time_vs_start", if (nt == null) JSONObject.NULL else nt - startS))
+                    }
+                }
+            }
+        } catch (_: Exception) { }
+        return JSONObject().put("call_at", call.date).put("dur", call.duration).put("incoming", call.incoming)
+            .put("tail", tail.takeLast(4)).put("files", files)
+    }
+
+    /** The newest recorder files, so the CRM can see how this phone names them. */
+    private fun newestFiles(): JSONArray {
+        val out = JSONArray()
+        try {
+            val cols = arrayOf(MediaStore.Audio.Media.DISPLAY_NAME, MediaStore.Audio.Media.DATA, MediaStore.Audio.Media.DURATION,
+                MediaStore.Audio.Media.SIZE, MediaStore.Audio.Media.DATE_MODIFIED)
+            applicationContext.contentResolver.query(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, cols, null, null,
+                "${MediaStore.Audio.Media.DATE_MODIFIED} DESC")?.use { c ->
+                while (c.moveToNext() && out.length() < 8) {
+                    val data = c.getString(1) ?: ""
+                    val low = data.lowercase()
+                    if (low.contains("whatsapp") || low.contains("leadorbit")) continue
+                    if (!(low.contains("call") || low.contains("record"))) continue
+                    out.put(JSONObject().put("name", (c.getString(0) ?: "").take(90)).put("dir", (File(data).parent ?: "").takeLast(40))
+                        .put("dur_ms", c.getLong(2)).put("size", c.getLong(3)).put("modified", c.getLong(4)))
+                }
+            }
+        } catch (_: Exception) { }
+        return out
+    }
+
     private fun recorderFolders(): JSONArray {
         val counts = LinkedHashMap<String, Int>()
         try {
@@ -462,6 +550,7 @@ class RecordingSyncWorker(context: Context, params: WorkerParameters) : Coroutin
                 .put("last_error", lastError)
                 .put("recorder_folders", recorderFolders())
                 .put("pending_delete", pending().length())
+                .put("unmatched", unmatched).put("newest_files", newestFiles())
             if (!health.has("last_found_at")) health.put("last_found_at", 0)
             val body = health.toString().toRequestBody("application/json".toMediaTypeOrNull())
             http.newCall(Request.Builder().url(HEALTH_URL).addHeader("Authorization", "Bearer $token").post(body).build())
