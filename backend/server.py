@@ -17526,7 +17526,9 @@ def _special_effective(r: dict, calls: List[dict], conn: List[dict], today: str)
     """Status is worked out, not typed: a hand-set status wins; otherwise what the AI heard on
     the recorded calls; otherwise whether the phone calls connected at all."""
     ai = r.get("ai") or {}
-    if r.get("stage_manual") and r.get("stage") in SPECIAL_STAGES:
+    # "Not called" / "No answer" are facts from the phone's call log, never a hand-set status:
+    # an old hand-saved "Not called" must not hide calls that were really made.
+    if r.get("stage_manual") and r.get("stage") in SPECIAL_STAGES and r.get("stage") not in ("new", "no_answer"):
         src, since = "manual", r.get("stage_at")
     elif ai.get("stage") in SPECIAL_STAGES:
         r["stage"], src, since = ai["stage"], "ai", ai.get("stage_since") or ai.get("at")
@@ -17594,8 +17596,24 @@ async def _special_analyse(row: dict, extra: Optional[dict] = None) -> Optional[
     if extra and extra.get("recording_id") not in seen and extra.get("transcript"):
         last_at = max(last_at, extra.get("at") or "")
         blocks.append((extra.get("at") or "", f"[latest call · {int(extra.get('recording_seconds') or 0)}s]\nSummary: {extra.get('summary')}\nPrice discussed: {extra.get('price_discussed')}\nTranscript:\n{str(extra.get('transcript') or '')[:6000]}"))
+    remarks_only = False
     if not blocks:
-        return None
+        # No recording reached the CRM. If she really spoke to them (call log) and wrote a
+        # remark, judge from the remark alone rather than leaving the company without a status.
+        if not forms or not (row.get("remarks") or []):
+            return None
+        talked = [c async for c in db.call_logs.find(
+            {"phone": {"$in": forms}, "call_start_at": {"$gte": (row.get("created_at") or "")[:10]},
+             "outcome": "connected", "duration_seconds": {"$gt": 0}},
+            {"_id": 0, "call_start_at": 1, "duration_seconds": 1}).sort("call_start_at", -1).limit(8)]
+        if not talked:
+            return None
+        remarks_only = True
+        last_at = talked[0].get("call_start_at") or ""
+        lines = ", ".join(f"{_iso_to_ist_day(c.get('call_start_at'))} {int(c.get('duration_seconds') or 0)}s" for c in reversed(talked))
+        blocks.append(("", f"(No call recording is available. The phone's call log shows these connected calls: {lines}. "
+                           "Judge ONLY from the executive's remarks below; if a remark says the call was cut or not picked up, "
+                           "use stage \"talked\" with blocker \"not_reachable\". Leave our_mistake empty and set remark_matches to null.)"))
     blocks.sort(key=lambda b: b[0])
     remarks = "\n".join(f"- {_iso_to_ist_day(m.get('at'))} {m.get('by_name')}: {m.get('text')}" for m in (row.get("remarks") or [])[-8:]) or "(none written)"
     today = datetime.now(_SPECIAL_IST).strftime("%Y-%m-%d")
@@ -17614,8 +17632,9 @@ async def _special_analyse(row: dict, extra: Optional[dict] = None) -> Optional[
         "why": str(j.get("why_no_order") or "")[:600], "wants": str(j.get("customer_wants") or "")[:400],
         "mistake": str(j.get("our_mistake") or "")[:400], "next_action": str(j.get("next_action") or "")[:400],
         "next_date": nd if re.fullmatch(r"\d{4}-\d{2}-\d{2}", nd) and nd >= today else "",
-        "remark_matches": j.get("remark_matches") if isinstance(j.get("remark_matches"), bool) else None,
-        "remark_gap": str(j.get("remark_gap") or "")[:400], "calls": len(blocks), "last_call_at": last_at, "at": now,
+        "remark_matches": j.get("remark_matches") if isinstance(j.get("remark_matches"), bool) and not remarks_only else None,
+        "remark_gap": str(j.get("remark_gap") or "")[:400], "calls": 0 if remarks_only else len(blocks),
+        "remarks_only": remarks_only, "last_call_at": last_at, "at": now,
         "stage_since": prev.get("stage_since") if prev.get("stage") == j["stage"] and prev.get("stage_since") else now,
     }
     await db.special_calls.update_one({"id": row["id"]}, {"$set": {"ai": ai}})
@@ -17772,7 +17791,11 @@ async def special_calling_update(sid: str, body: SpecialUpdateInput, user: dict 
     elif body.stage is not None:
         if body.stage not in SPECIAL_STAGES:
             raise HTTPException(status_code=400, detail="Unknown stage")
-        if body.stage != stage or not row.get("stage_manual"):
+        if body.stage in ("new", "no_answer"):
+            # these two come from the call log; picking one just hands the status back to automatic
+            sets.update({"stage_manual": False, "stage": "new", "stage_at": now})
+            stage = "new"
+        elif body.stage != stage or not row.get("stage_manual"):
             sets["stage"], sets["stage_at"], sets["stage_manual"] = body.stage, now, True
             stage = body.stage
             if stage in ("won", "lost", "new"):
