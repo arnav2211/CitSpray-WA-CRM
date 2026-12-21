@@ -231,7 +231,12 @@ class RecordingSyncWorker(context: Context, params: WorkerParameters) : Coroutin
                 val dur = it.getInt(2)
                 if (newest.length() < 10) newest.put(JSONObject().put("at", it.getLong(1)).put("dur", dur).put("type", type)
                     .put("tail", number.filter { c -> c.isDigit() }.takeLast(4)))
-                if (type != CallLog.Calls.INCOMING_TYPE && type != CallLog.Calls.OUTGOING_TYPE) continue
+                // 2.3.5: some phones (ASUS ZenFone) log outgoing calls with their own type number (9),
+                // not the standard 2. Any call with talk time that is not a missed / rejected /
+                // blocked / voicemail entry is a real call; everything that is not incoming is outgoing.
+                if (type == CallLog.Calls.MISSED_TYPE || type == CallLog.Calls.VOICEMAIL_TYPE ||
+                    type == CallLog.Calls.REJECTED_TYPE || type == CallLog.Calls.BLOCKED_TYPE ||
+                    type == CallLog.Calls.ANSWERED_EXTERNALLY_TYPE) continue
                 if (number.isBlank()) continue
                 if (dur < maxOf(1, minSeconds)) continue
                 out.add(CallEntry(number, it.getLong(1), dur, type == CallLog.Calls.INCOMING_TYPE))
