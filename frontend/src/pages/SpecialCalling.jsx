@@ -29,6 +29,13 @@ const STUCK = {
   owner_not_available: "Owner / buyer not available", quality_doubt: "Doubt about quality",
   transport: "Transport / delivery issue", not_reachable: "Not reachable", wrong_number: "Wrong number", other: "Other",
 };
+// How good a prospect is, once we have spoken to them.
+const GRADE = {
+  A: { label: "Interested now", cls: "bg-[#0A7A35] text-white border-[#0A7A35]" },
+  B: { label: "Interested later", cls: "bg-amber-100 text-amber-900 border-amber-400" },
+  C: { label: "Uses it, not buying from us", cls: "bg-sky-100 text-sky-900 border-sky-400" },
+  D: { label: "No requirement", cls: "bg-gray-200 text-gray-700 border-gray-400" },
+};
 const OPEN = ["no_answer", "call_later", "talked", "interested", "sample_sent", "quote_sent", "negotiation"];
 const fmtDay = (d) => (d ? new Date(d + "T00:00:00").toLocaleDateString("en-IN", { day: "numeric", month: "short" }) : "");
 const fmtAt = (s) => (s ? new Date(s).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" }) : "");
@@ -40,8 +47,9 @@ const SRC = { manual: "set by hand", ai: "by AI from the call", calls: "from cal
 
 const VIEWS = [
   ["todo", "To do now"], ["new", "Not called"], ["open", "In progress"], ["hot", "Interested → Negotiation"],
-  ["differs", "AI and remark differ"], ["won", "Won"], ["lost", "Lost"], ["all", "All"],
+  ["differs", "AI and remark differ"], ["won", "Won"], ["lost", "Lost"], ["all", "All"], ["report", "Calling report"],
 ];
+const csvCell = (v) => `"${String(v ?? "").replace(/"/g, '""').replace(/\r?\n/g, " ")}"`;
 
 export default function SpecialCalling() {
   const { user } = useAuth();
@@ -52,6 +60,7 @@ export default function SpecialCalling() {
   const [listId, setListId] = useState("");
   const [view, setView] = useState("todo");
   const [stuckF, setStuckF] = useState("");
+  const [gradeF, setGradeF] = useState("");
   const [q, setQ] = useState("");
   const [open, setOpen] = useState(null);
   const [draft, setDraft] = useState({});
@@ -72,6 +81,11 @@ export default function SpecialCalling() {
     const s = q.trim().toLowerCase();
     if (s) r = r.filter((x) => [x.name, x.area, x.contact, x.segment, ...(x.phones || [])].join(" ").toLowerCase().includes(s));
     if (stuckF) r = r.filter((x) => x.stuck_reason === stuckF);
+    if (gradeF) r = r.filter((x) => (gradeF === "none" ? x.calls_connected > 0 && !x.grade : x.grade === gradeF));
+    if (view === "report") {
+      const g = (x) => (x.grade ? "ABCD".indexOf(x.grade) : x.calls_connected ? 4 : 5);
+      return r.filter((x) => x.calls > 0).sort((a, b) => g(a) - g(b) || (b.last_call_at || "").localeCompare(a.last_call_at || ""));
+    }
     if (view === "todo") r = r.filter((x) => x.stage === "new" || (OPEN.includes(x.stage) && (!x.next_at || x.next_at <= today)));
     else if (view === "new") r = r.filter((x) => x.stage === "new");
     else if (view === "open") r = r.filter((x) => OPEN.includes(x.stage));
@@ -83,7 +97,23 @@ export default function SpecialCalling() {
       r = [...r].sort((a, b) => rank(a) - rank(b) || (a.next_at || "9").localeCompare(b.next_at || "9") || a.sr - b.sr);
     }
     return r;
-  }, [data, q, view, stuckF, today]);
+  }, [data, q, view, stuckF, gradeF, today]);
+
+  const lastRemark = (x) => { const m = (x.remarks || [])[(x.remarks || []).length - 1]; return m ? m.text : ""; };
+  const downloadReport = () => {
+    const head = ["Grade", "Company", "Segment", "Area", "Phones", "Calls", "Connected", "Talk (s)", "Last call", "Status", "Stuck on", "AI: why no order", "AI: customer wants", "AI: do next", "Her remark", "Next call"];
+    const lines = rows.map((x) => [x.grade ? `${x.grade} - ${GRADE[x.grade].label}` : (x.calls_connected ? "Not graded" : "Not reached"), x.name, x.segment, x.area, (x.phones || []).join(" / "), x.calls, x.calls_connected, x.talk_seconds, fmtAt(x.last_call_at), STAGE[x.stage]?.label, STUCK[x.stuck_reason] || "", x.ai?.why, x.ai?.wants, x.ai?.next_action, lastRemark(x), x.next_at].map(csvCell).join(","));
+    const blob = new Blob(["\ufeff" + [head.map(csvCell).join(","), ...lines].join("\r\n")], { type: "text/csv;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = `special-calling-report-${today}.csv`; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  };
+  const setGrade = async (r, g) => {
+    setBusy(true);
+    try { await api.post(`/special-calling/${r.id}/update`, { grade: g }); toast.success(g ? `Marked ${g}` : "Grade is automatic again"); load(); }
+    catch (e) { toast.error(errMsg(e)); }
+    finally { setBusy(false); }
+  };
 
   const openRow = (r) => {
     if (open === r.id) { setOpen(null); return; }
@@ -175,6 +205,21 @@ export default function SpecialCalling() {
                 ))}
               </div>
 
+              {rep.grades && (
+                <div data-testid="special-grades">
+                  <div className="text-[10px] uppercase tracking-widest text-gray-500 font-bold mb-1.5">Companies she spoke to, by grade{rep.called_today ? ` · today: ${rep.called_today} called, ${rep.connected_today} spoke` : ""}</div>
+                  <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
+                    {[...Object.keys(GRADE), "none"].map((g) => (
+                      <button type="button" key={g} onClick={() => { setGradeF(gradeF === g ? "" : g); setView("report"); setStuckF(""); }} data-testid={`special-grade-${g}`}
+                        className={`border p-2.5 text-left ${gradeF === g ? "ring-2 ring-gray-900" : ""} ${g === "none" ? "border-gray-200 bg-white" : GRADE[g].cls}`}>
+                        <div className="font-chivo font-black text-xl">{g === "none" ? "" : `${g} · `}{rep.grades[g] || 0}</div>
+                        <div className="text-[11px] font-bold">{g === "none" ? "Spoke, not clear yet" : GRADE[g].label}</div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div>
                 <div className="text-[10px] uppercase tracking-widest text-gray-500 font-bold mb-1.5">Pipeline</div>
                 <div className="flex flex-wrap gap-1.5">
@@ -235,7 +280,7 @@ export default function SpecialCalling() {
         <>
           <div className="flex flex-wrap items-center gap-2">
             {VIEWS.map(([k, label]) => (
-              <button key={k} type="button" onClick={() => { setView(k); setStuckF(""); }} data-testid={`special-view-${k}`}
+              <button key={k} type="button" onClick={() => { setView(k); setStuckF(""); setGradeF(""); }} data-testid={`special-view-${k}`}
                 className={`border px-3 py-1.5 text-[11px] font-bold uppercase tracking-wider ${view === k ? "bg-gray-900 text-white border-gray-900" : "border-gray-300 text-gray-600 bg-white"}`}>
                 {label}
               </button>
@@ -247,9 +292,37 @@ export default function SpecialCalling() {
             </div>
           </div>
           {stuckF && <div className="text-xs">Showing: <b>{STUCK[stuckF]}</b> <button type="button" className="underline ml-1" onClick={() => setStuckF("")}>clear</button></div>}
-          <div className="text-xs text-gray-500">{rows.length} compan{rows.length === 1 ? "y" : "ies"}</div>
+          {gradeF && <div className="text-xs">Showing grade: <b>{gradeF === "none" ? "Spoke, not clear yet" : `${gradeF} · ${GRADE[gradeF].label}`}</b> <button type="button" className="underline ml-1" onClick={() => setGradeF("")}>clear</button></div>}
+          <div className="text-xs text-gray-500 flex items-center gap-3">
+            <span>{rows.length} compan{rows.length === 1 ? "y" : "ies"}{view === "report" ? " called" : ""}</span>
+            {view === "report" && rows.length > 0 && <button type="button" onClick={downloadReport} className="border border-gray-900 px-2.5 py-1 font-bold text-gray-900 bg-white" data-testid="special-download">Download Excel (CSV)</button>}
+          </div>
 
-          <div className="space-y-2">
+          {view === "report" && rows.length > 0 && (
+            <div className="border border-gray-200 bg-white overflow-x-auto" data-testid="special-report-table">
+              <table className="w-full text-xs">
+                <thead className="bg-gray-900 text-white text-left">
+                  <tr>{["Grade", "Company", "Calls", "Last call", "Status", "What the AI heard", "Her remark", "Next"].map((h) => <th key={h} className="px-2 py-2 font-bold uppercase tracking-wider text-[10px] whitespace-nowrap">{h}</th>)}</tr>
+                </thead>
+                <tbody>
+                  {rows.map((x) => (
+                    <tr key={x.id} className="border-t border-gray-200 align-top hover:bg-gray-50 cursor-pointer" onClick={() => { setView("all"); setGradeF(""); setQ(x.name); setOpen(null); }}>
+                      <td className="px-2 py-2 whitespace-nowrap">{x.grade ? <span className={`border px-1.5 py-0.5 font-bold ${GRADE[x.grade].cls}`} title={GRADE[x.grade].label}>{x.grade}</span> : <span className="text-gray-400">{x.calls_connected ? "?" : "-"}</span>}</td>
+                      <td className="px-2 py-2 min-w-[180px]"><div className="font-bold">{x.name}</div><div className="text-gray-500">{[x.area, (x.phones || [])[0]].filter(Boolean).join(" · ")}</div></td>
+                      <td className="px-2 py-2 whitespace-nowrap font-mono">{x.calls} · {x.calls_connected ? mins(x.talk_seconds) : "no pickup"}</td>
+                      <td className="px-2 py-2 whitespace-nowrap">{fmtAt(x.last_call_at)}</td>
+                      <td className="px-2 py-2"><span className={`border px-1.5 py-0.5 whitespace-nowrap ${(STAGE[x.stage] || STAGE.new).cls}`}>{(STAGE[x.stage] || STAGE.new).label}</span>{x.stuck_reason && <div className="text-gray-600 mt-1">{STUCK[x.stuck_reason]}</div>}</td>
+                      <td className="px-2 py-2 min-w-[260px] text-[#5B21B6]">{x.ai?.why || ""}{x.ai?.next_action && <div className="text-gray-700 mt-0.5"><b>Do next:</b> {x.ai.next_action}</div>}</td>
+                      <td className="px-2 py-2 min-w-[160px]">{lastRemark(x)}{x.ai?.remark_matches === false && <div className="text-[#B00000] font-bold">differs from the call</div>}</td>
+                      <td className="px-2 py-2 whitespace-nowrap">{OPEN.includes(x.stage) && x.next_at ? fmtDay(x.next_at) : ""}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <div className={`space-y-2 ${view === "report" ? "hidden" : ""}`}>
             {rows.map((r) => {
               const st = STAGE[r.stage] || STAGE.new;
               const overdue = OPEN.includes(r.stage) && r.next_at && r.next_at < today;
@@ -272,6 +345,7 @@ export default function SpecialCalling() {
                       {r.stuck_reason && <span className="border border-gray-300 px-1.5 py-0.5 text-gray-700">{STUCK[r.stuck_reason]}</span>}
                       {OPEN.includes(r.stage) && r.next_at && <span className={`px-1.5 py-0.5 border ${overdue ? "border-[#B00000] text-[#B00000] font-bold" : "border-gray-300 text-gray-700"}`}>{overdue ? "Overdue " : "Next "}{fmtDay(r.next_at)}</span>}
                       <span className={`border px-2 py-0.5 font-bold uppercase tracking-wider ${st.cls}`}>{st.label}</span>
+                      {r.grade && <span className={`border px-2 py-0.5 font-black ${GRADE[r.grade].cls}`} title={GRADE[r.grade].label}>{r.grade}</span>}
                     </span>
                   </button>
 
@@ -307,7 +381,7 @@ export default function SpecialCalling() {
                       <div className="grid grid-cols-1 lg:grid-cols-2 gap-2">
                         <div className="text-xs border-l-4 border-[#7C3AED] bg-[#F5F3FF] p-2 space-y-1" data-testid="special-ai">
                           <div className="flex items-center justify-between">
-                            <div className="text-[10px] uppercase tracking-widest text-[#7C3AED] font-bold flex items-center gap-1"><Sparkle size={11} weight="fill" /> What the AI heard{r.ai ? ` (${r.ai.calls} recorded call${r.ai.calls === 1 ? "" : "s"})` : ""}</div>
+                            <div className="text-[10px] uppercase tracking-widest text-[#7C3AED] font-bold flex items-center gap-1"><Sparkle size={11} weight="fill" /> What the AI heard{r.ai ? (r.ai.calls ? ` (${r.ai.calls} recorded call${r.ai.calls === 1 ? "" : "s"})` : " (from her remark only, no recording)") : ""}</div>
                             {(r.ai || r.last_ai) && <button type="button" disabled={busy} onClick={() => analyse(r)} title="Read the calls again" className="text-[#7C3AED] disabled:opacity-40"><ArrowsClockwise size={13} /></button>}
                           </div>
                           {r.ai ? (
@@ -332,6 +406,18 @@ export default function SpecialCalling() {
                           {r.ai?.remark_matches === true && <div className="text-[#0A7A35]">Matches what was said on the call.</div>}
                         </div>
                       </div>
+
+                      {(r.calls_connected > 0 || r.grade) && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs" data-testid="special-grade-pick">
+                          <span className="text-[10px] uppercase tracking-widest text-gray-500 font-bold mr-1">Grade</span>
+                          {Object.keys(GRADE).map((g) => (
+                            <button key={g} type="button" disabled={busy} onClick={() => setGrade(r, g)}
+                              className={`border px-2 py-1 font-bold ${r.grade === g ? GRADE[g].cls + " ring-2 ring-gray-900" : "border-gray-300 text-gray-600 bg-white"}`}>{g} · {GRADE[g].label}</button>
+                          ))}
+                          <span className="text-gray-400">{r.grade ? (r.grade_source === "manual" ? "set by hand" : r.grade_source === "ai" ? "by AI" : "from the status") : "not graded yet"}</span>
+                          {r.grade_source === "manual" && <button type="button" disabled={busy} onClick={() => setGrade(r, "")} className="underline text-[#7C3AED]">Back to automatic</button>}
+                        </div>
+                      )}
 
                       <div>
                         <div className="text-[10px] uppercase tracking-widest text-gray-500 font-bold mb-1">Remark</div>

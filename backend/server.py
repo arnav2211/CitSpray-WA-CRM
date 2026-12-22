@@ -17485,6 +17485,23 @@ _SPECIAL_IST = timezone(timedelta(hours=5, minutes=30))
 SPECIAL_OPEN = ["no_answer", "call_later", "talked", "interested", "sample_sent", "quote_sent", "negotiation"]
 SPECIAL_STUCK = ["price_high", "has_supplier", "no_requirement", "small_qty", "wants_sample", "wants_credit",
                  "owner_not_available", "quality_doubt", "transport", "not_reachable", "wrong_number", "other"]
+# How good a prospect is, once we have really spoken to them:
+#   A = interested now   B = will be interested later   C = uses pine oil but is not buying from us
+#   D = no requirement at all
+SPECIAL_GRADES = ["A", "B", "C", "D"]
+
+
+def _special_grade_guess(stage: str, blocker: str) -> str:
+    """Grade from the status alone, for companies the AI has not graded."""
+    if stage in ("interested", "sample_sent", "quote_sent", "negotiation", "won"):
+        return "A"
+    if stage == "call_later":
+        return "B"
+    if blocker in ("has_supplier", "price_high", "quality_doubt", "wants_credit", "transport", "small_qty"):
+        return "C"
+    if blocker in ("no_requirement", "wrong_number"):
+        return "D"
+    return ""
 
 
 class SpecialUpdateInput(BaseModel):
@@ -17496,6 +17513,7 @@ class SpecialUpdateInput(BaseModel):
     contact: Optional[str] = None
     add_phone: Optional[str] = None
     auto: Optional[bool] = None          # True = drop the hand-set status, follow calls + AI again
+    grade: Optional[str] = None          # A/B/C/D set by hand; "" = back to the AI's grade
 
 
 class SpecialImportInput(BaseModel):
@@ -17541,6 +17559,15 @@ def _special_effective(r: dict, calls: List[dict], conn: List[dict], today: str)
     r["stage_source"], r["stage_since"] = src, since
     if not r.get("stuck_reason") and ai.get("blocker") in SPECIAL_STUCK and r["stage"] not in ("new", "no_answer", "won"):
         r["stuck_reason"], r["stuck_source"] = ai["blocker"], "ai"
+    # Grade A-D: only for companies we have actually spoken to.
+    if r.get("grade_manual") and r.get("grade") in SPECIAL_GRADES:
+        r["grade_source"] = "manual"
+    elif not conn and src != "manual":
+        r["grade"], r["grade_source"] = "", ""
+    elif ai.get("grade") in SPECIAL_GRADES:
+        r["grade"], r["grade_source"] = ai["grade"], "ai"
+    else:
+        r["grade"], r["grade_source"] = _special_grade_guess(r["stage"], r.get("stuck_reason") or ""), "status"
     if r["stage"] in SPECIAL_OPEN and not r.get("next_at"):
         nx = ai.get("next_date") or ""
         last = _iso_to_ist_day(calls[0].get("call_start_at")) if calls else ""
@@ -17570,6 +17597,7 @@ Return ONLY JSON:
  "customer_wants": "what the customer asked for or needs next (lower rate, sample, COA, credit, smaller pack...) or empty",
  "our_mistake": "what the executive did wrong or missed on the call that cost us, or empty if nothing",
  "next_action": "the one next thing to do to move this to an order",
+ "grade": one of ["A","B","C","D",""] - A = interested in pine oil NOW (asked rate / sample / quantity, or wants details sent); B = no need right now but open to us, will buy LATER (said call later, next month, when stock finishes, keep in touch); C = they DO use pine oil but are not buying from us (already has a supplier, our rate is high, refused to switch); D = pine oil is NOT required at all (does not use it, wrong business, wrong number). "" only if nobody actually spoke (call cut, not picked up),
  "next_date": "YYYY-MM-DD the customer asked to be called / when to follow up, or empty (today is {today})",
  "remark_matches": true/false/null (null when there is no executive remark; false when her remark leaves out or contradicts something important said on the call),
  "remark_gap": "if false: what her remark missed or got wrong, one sentence; else empty"}}
@@ -17632,6 +17660,7 @@ async def _special_analyse(row: dict, extra: Optional[dict] = None) -> Optional[
         "why": str(j.get("why_no_order") or "")[:600], "wants": str(j.get("customer_wants") or "")[:400],
         "mistake": str(j.get("our_mistake") or "")[:400], "next_action": str(j.get("next_action") or "")[:400],
         "next_date": nd if re.fullmatch(r"\d{4}-\d{2}-\d{2}", nd) and nd >= today else "",
+        "grade": j.get("grade") if j.get("grade") in SPECIAL_GRADES else "",
         "remark_matches": j.get("remark_matches") if isinstance(j.get("remark_matches"), bool) and not remarks_only else None,
         "remark_gap": str(j.get("remark_gap") or "")[:400], "calls": 0 if remarks_only else len(blocks),
         "remarks_only": remarks_only, "last_call_at": last_at, "at": now,
@@ -17702,10 +17731,12 @@ async def special_calling_list(list_id: Optional[str] = None, user: dict = Depen
     today = datetime.now(_SPECIAL_IST).strftime("%Y-%m-%d")
     now = now_utc()
     funnel = {s: 0 for s in SPECIAL_STAGES}
+    grades = {"A": 0, "B": 0, "C": 0, "D": 0, "none": 0}
     stuck: Dict[str, int] = {}
     aging: List[dict] = []
     rep = {"total": len(rows), "called": 0, "connected": 0, "calls": 0, "talk_seconds": 0, "not_called": 0,
-           "due_today": 0, "overdue": 0, "no_next_date": 0, "no_remark": 0, "won_value": 0.0, "updated_today": 0, "remark_differs": 0, "no_recording": 0}
+           "due_today": 0, "overdue": 0, "no_next_date": 0, "no_remark": 0, "won_value": 0.0, "updated_today": 0, "remark_differs": 0, "no_recording": 0,
+           "called_today": 0, "connected_today": 0}
     for r in rows:
         calls: List[dict] = []
         for p in r.get("phones") or []:
@@ -17726,6 +17757,11 @@ async def special_calling_list(list_id: Optional[str] = None, user: dict = Depen
         if conn and not ai:
             rep["no_recording"] += 1
         funnel[stage] = funnel.get(stage, 0) + 1
+        if conn or r.get("grade"):
+            grades[r.get("grade") or "none"] += 1
+        if any(_iso_to_ist_day(c.get("call_start_at")) == today for c in calls):
+            rep["called_today"] += 1
+            rep["connected_today"] += 1 if any(_iso_to_ist_day(c.get("call_start_at")) == today for c in conn) else 0
         rep["calls"] += len(calls)
         rep["talk_seconds"] += r["talk_seconds"]
         rep["called"] += 1 if calls else 0
@@ -17759,9 +17795,9 @@ async def special_calling_list(list_id: Optional[str] = None, user: dict = Depen
         if conn and not (r.get("remarks") or []):
             rep["no_remark"] += 1
     aging.sort(key=lambda a: -a["days"])
-    rep.update({"funnel": funnel, "stuck": stuck, "aging": aging[:30], "today": today})
+    rep.update({"grades": grades, "funnel": funnel, "stuck": stuck, "aging": aging[:30], "today": today})
     return {"lists": lists, "list_id": list_id, "rows": rows, "report": rep,
-            "stages": SPECIAL_STAGES, "stuck": SPECIAL_STUCK}
+            "stages": SPECIAL_STAGES, "stuck": SPECIAL_STUCK, "grades": SPECIAL_GRADES}
 
 
 def _iso_to_ist_day(s: Optional[str]) -> str:
@@ -17819,6 +17855,10 @@ async def special_calling_update(sid: str, body: SpecialUpdateInput, user: dict 
             raise HTTPException(status_code=400, detail="Phone number looks wrong")
         if p not in (row.get("phones") or []):
             push["phones"] = p
+    if body.grade is not None:
+        if body.grade and body.grade not in SPECIAL_GRADES:
+            raise HTTPException(status_code=400, detail="Grade must be A, B, C or D")
+        sets["grade"], sets["grade_manual"] = body.grade, bool(body.grade)
     text = (body.remark or "").strip()
     if text:
         push["remarks"] = {"id": str(uuid.uuid4()), "by_id": user["id"], "by_name": user.get("name"),
