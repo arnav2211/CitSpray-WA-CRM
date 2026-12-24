@@ -4257,10 +4257,37 @@ async def sync_call_batch(body: CallSyncBatchInput, user: dict = Depends(get_cur
     matched_count = 0
     reassigned_count = 0
 
-    for record in body.logs:
-        norm = normalize_phone_display(record.phone)
+    # A phone whose request times out (okhttp gives up after 10 s) never moves its
+    # watermark and re-sends the SAME history every retry, while the server kept
+    # working through every abandoned copy (2026-12-24: load 42). Each report that
+    # was fully handled is remembered in call_sync_seen, so a repeat costs one
+    # indexed lookup for the whole batch instead of 4+ queries per call.
+    def _seen_key(rec, norm_phone: str) -> str:
+        raw = "|".join([user["id"], company or "", norm_phone, str(rec.timestamp), str(rec.duration_seconds),
+                        rec.call_type or "", rec.direction or "", (rec.note or "").strip(), rec.lead_status or ""])
+        return hashlib.sha1(raw.encode("utf-8", "ignore")).hexdigest()
+
+    _norms = [normalize_phone_display(r.phone) for r in body.logs]
+    _keys = [_seen_key(r, n) if n else None for r, n in zip(body.logs, _norms)]
+    _seen: set = set()
+    _want = [k for k in _keys if k]
+    for _i in range(0, len(_want), 500):
+        async for d in db.call_sync_seen.find({"_id": {"$in": _want[_i:_i + 500]}}, {"_id": 1}):
+            _seen.add(d["_id"])
+
+    async def _mark_seen(k: str):
+        try:
+            await db.call_sync_seen.update_one({"_id": k}, {"$setOnInsert": {"at": now_utc()}}, upsert=True)
+        except Exception:
+            pass
+
+    for record, norm, _key in zip(body.logs, _norms, _keys):
         if not norm:
             continue
+        if _key in _seen:
+            synced_count += 1
+            continue
+        _seen.add(_key)  # the same call listed twice in one batch
         
         # Determine outcome (support direct outcome mappings from dialer UI)
         if record.call_type in ("connected", "busy", "rejected", "no_response", "invalid", "not_reachable"):
@@ -4327,6 +4354,7 @@ async def sync_call_batch(body: CallSyncBatchInput, user: dict = Depends(get_cur
             await db.call_logs.update_one({"id": existing["id"]}, {"$set": update_fields})
             if lead:
                 await _call_bump_lead(lead, existing["id"], update_fields["outcome"], record.lead_status)
+            await _mark_seen(_key)
             continue
 
         picked = outcome
@@ -4397,6 +4425,7 @@ async def sync_call_batch(body: CallSyncBatchInput, user: dict = Depends(get_cur
             await db.call_logs.insert_one(doc.copy())
             
         synced_count += 1
+        await _mark_seen(_key)
         
     return {
         "success": True,
@@ -15284,6 +15313,15 @@ async def seed_data():
     await db.wa_calls.create_index("id", unique=True)
     await db.wa_calls.create_index([("status", 1), ("created_at", -1)])
     await db.ws_outbox.create_index("ts", expireAfterSeconds=300)
+    try:
+        await db.call_sync_seen.create_index("at", expireAfterSeconds=30 * 86400)
+        await db.live_phone_calls.create_index([("user_id", 1), ("state", 1), ("started_at", -1)])
+        await db.live_phone_calls.create_index("id")
+        await db.internal_messages.create_index([("agent_id", 1), ("lead_id", 1)])
+        await db.admin_alerts.create_index("recipient_ids")
+        await db.users.create_index("id")
+    except Exception as e:
+        logger.warning(f"perf index creation failed: {e}")
     await db.wa_blocks.create_index([("company", 1), ("phone", 1)], unique=True)
     await db.wa_call_requests.create_index([("requested_by", 1), ("lead_id", 1), ("status", 1)])
     await db.wa_call_requests.create_index([("status", 1), ("created_at", -1)])
