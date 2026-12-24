@@ -67,7 +67,7 @@ export default function TransferRequests() {
           <p className="text-xs text-gray-500 mt-1 max-w-2xl">
             {isAdmin
               ? "Executives request reassignment of leads currently owned by another agent. Approve to transfer ownership; reject to keep current."
-              : "Track the status of reassignment requests you've raised. Admin will approve or reject."}
+              : "Requests for your leads: approve to hand the lead over, or reject to keep it. Requests you raised are decided by the lead's owner or admin."}
           </p>
         </div>
         <button onClick={load} className="border border-gray-900 hover:bg-gray-900 hover:text-white px-3 py-2 text-[10px] uppercase tracking-widest font-bold flex items-center gap-1" data-testid="tr-refresh">
@@ -99,11 +99,20 @@ export default function TransferRequests() {
               return (
                 <div key={r.id} className="px-5 py-4 flex flex-wrap items-center gap-4" data-testid={`tr-row-${r.id}`}>
                   <div className="flex-1 min-w-[240px]">
-                    <div className="font-semibold text-sm flex items-center gap-2 flex-wrap">
-                      <span className="text-[#002FA7]">{requester?.name || r.from_user_name || r.from_user_id}</span>
+                    <div className="font-chivo font-black text-base leading-tight" data-testid={`tr-lead-name-${r.id}`}>
+                      {r.lead_name || r.lead_phone || "Lead"}
+                      {r.lead_name && r.lead_phone && r.lead_name !== r.lead_phone && (
+                        <span className="ml-2 font-mono font-normal text-xs text-gray-500">{r.lead_phone}</span>
+                      )}
+                      {r.lead_source && (
+                        <span className="ml-2 align-middle text-[9px] uppercase tracking-widest font-bold text-gray-500 border border-gray-300 px-1.5 py-0.5">{r.lead_source}</span>
+                      )}
+                    </div>
+                    <div className="font-semibold text-sm flex items-center gap-2 flex-wrap mt-1">
+                      <span className="text-[#002FA7]">{requester?.name || r.from_user_name || "Someone"} wants it</span>
                       <ArrowRight size={11} weight="bold" className="text-gray-400" />
                       <span className="text-gray-500">
-                        currently <b>{currentOwner?.name || (r.current_assignee_id ? r.current_assignee_id.slice(0, 6) : "Unassigned")}</b>
+                        {r.status === "pending" ? "currently with" : "was with"} <b>{currentOwner?.name || (r.current_assignee_id ? "another executive" : "Unassigned")}</b>
                       </span>
                     </div>
                     {r.reason && (
@@ -119,7 +128,7 @@ export default function TransferRequests() {
                     className="border border-gray-900 hover:bg-gray-900 hover:text-white px-3 py-1.5 text-[10px] uppercase tracking-widest font-bold flex items-center gap-1"
                     data-testid={`tr-open-lead-${r.id}`}
                   >Open lead <ArrowRight size={10} weight="bold" /></button>
-                  {isAdmin && r.status === "pending" && (
+                  {(r.can_decide ?? (isAdmin && r.status === "pending")) && (
                     <div className="flex items-center gap-2">
                       <button
                         onClick={() => decide(r.id, "approve")}

@@ -307,6 +307,11 @@ export default function LeadDrawer({ leadId, onClose }) {
   };
 
   const reassign = async (userId) => {
+    if (user.role !== "admin") {
+      const to = execs.find((x) => x.id === userId);
+      if (userId === lead.assigned_to) return;
+      if (!window.confirm(`Give ${lead.customer_name || "this lead"} to ${to?.name || "this executive"}? It will leave your list.`)) return;
+    }
     try {
       await api.post(`/leads/${activeLeadId}/reassign`, { assigned_to: userId });
       loadAll();
@@ -462,10 +467,10 @@ export default function LeadDrawer({ leadId, onClose }) {
           <select value={lead.status} onChange={(e) => update({ status: e.target.value })} className="border border-gray-300 px-2 py-2 text-sm" data-testid="lead-status-select">
             {STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
           </select>
-          {isAdmin && (
+          {(isAdmin || (user.role === "executive" && lead.assigned_to === user.id)) && (
             <select value={lead.assigned_to || ""} onChange={(e) => e.target.value && reassign(e.target.value)} className="border border-gray-300 px-2 py-2 text-sm" data-testid="lead-reassign-select">
               <option value="">— Reassign —</option>
-              {execs.map((x) => <option key={x.id} value={x.id}>{x.role === "admin" ? `${x.name} (admin)` : x.name}</option>)}
+              {(isAdmin ? execs : execs.filter((x) => x.active !== false && (x.role === "admin" || (x.company || "citspray") === (lead.company || "citspray")))).map((x) => <option key={x.id} value={x.id}>{x.role === "admin" ? `${x.name} (admin)` : x.name}</option>)}
             </select>
           )}
           <button

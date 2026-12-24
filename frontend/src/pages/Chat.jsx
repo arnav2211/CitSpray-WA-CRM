@@ -762,6 +762,10 @@ function ChatThread({ conv, user, execs, onClose, onChanged, initialTab, initial
   const isAdmin = user.role === "admin";
   const { isFragvansh } = useCompany();
   const canMessage = isAdmin || conv.assigned_to === user.id;
+  // Admin moves any lead; an executive can hand over a lead they own.
+  const canReassign = isAdmin || (user.role === "executive" && conv.assigned_to === user.id);
+  const reassignOptions = isAdmin ? execs : execs.filter(x => x.active !== false
+    && (x.role === "admin" || (x.company || "citspray") === (conv.company || (isFragvansh ? "fragvansh" : "citspray"))));
   const [messages, setMessages] = useState([]);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [hasOlder, setHasOlder] = useState(true);
@@ -1398,7 +1402,11 @@ function ChatThread({ conv, user, execs, onClose, onChanged, initialTab, initial
   };
 
   const reassign = async (newAssigneeId) => {
-    if (!isAdmin || !newAssigneeId || newAssigneeId === conv.assigned_to) return;
+    if (!canReassign || !newAssigneeId || newAssigneeId === conv.assigned_to) return;
+    if (!isAdmin) {
+      const to = execs.find(x => x.id === newAssigneeId);
+      if (!window.confirm(`Give ${conv.customer_name || "this lead"} to ${to?.name || "this executive"}? It will leave your list.`)) return;
+    }
     setSavingMeta(true);
     try {
       await api.post(`/leads/${conv.id}/reassign`, { assigned_to: newAssigneeId });
@@ -1803,8 +1811,8 @@ function ChatThread({ conv, user, execs, onClose, onChanged, initialTab, initial
             )}
             {conv.id && <WaCallButton leadId={conv.id} />}
             {conv.id && <WaBlockMenu conv={conv} onChanged={onChanged} />}
-            {/* Admin: reassign dropdown ; executive: read-only assignee */}
-            {isAdmin ? (
+            {/* Admin: reassign any lead ; executive: reassign own lead, else read-only */}
+            {canReassign ? (
               <span className="flex items-center gap-1">
                 <Tag size={11} />
                 <select
@@ -1814,8 +1822,8 @@ function ChatThread({ conv, user, execs, onClose, onChanged, initialTab, initial
                   data-testid="chat-reassign-select"
                   className="border border-gray-300 px-1.5 py-0.5 text-[11px] disabled:bg-gray-100"
                 >
-                  <option value="">— Unassigned —</option>
-                  {execs.map(x => <option key={x.id} value={x.id}>{x.role === "admin" ? `${x.name} (admin)` : x.name}</option>)}
+                  {isAdmin && <option value="">— Unassigned —</option>}
+                  {reassignOptions.map(x => <option key={x.id} value={x.id}>{x.role === "admin" ? `${x.name} (admin)` : x.name}</option>)}
                 </select>
               </span>
             ) : (

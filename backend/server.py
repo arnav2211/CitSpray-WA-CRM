@@ -903,7 +903,7 @@ async def list_users(user: dict = Depends(get_current_user), include_former: boo
     else:
         users = await db.users.find(q, {
             "_id": 0, "id": 1, "name": 1, "username": 1, "role": 1,
-            "active": 1, "department": 1, "employee_code": 1,
+            "active": 1, "department": 1, "employee_code": 1, "company": 1,
         }).to_list(500)
     return users
 
@@ -3932,8 +3932,21 @@ async def remove_phone(lead_id: str, phone: str = Query(...), user: dict = Depen
     return await db.leads.find_one({"id": lead_id}, {"_id": 0})
 
 @api.post("/leads/{lead_id}/reassign")
-async def reassign_lead(lead_id: str, body: ReassignInput, admin: dict = Depends(require_admin)):
-    await assign_lead(lead_id, target_user_id=body.assigned_to, by_user_id=admin["id"])
+async def reassign_lead(lead_id: str, body: ReassignInput, user: dict = Depends(get_current_user)):
+    # Admin can move any lead. An executive can hand over a lead they own to
+    # another executive (or an admin) of the same company, without a request.
+    if user["role"] != "admin":
+        if user["role"] != "executive":
+            raise HTTPException(status_code=403, detail="Not allowed")
+        cur = await db.leads.find_one({"id": lead_id}, {"_id": 0, "assigned_to": 1})
+        if not cur:
+            raise HTTPException(status_code=404, detail="Lead not found")
+        if cur.get("assigned_to") != user["id"]:
+            raise HTTPException(status_code=403, detail="You can only reassign your own leads")
+        tgt = await db.users.find_one({"id": body.assigned_to}, {"_id": 0, "role": 1})
+        if not tgt or tgt.get("role") not in ("executive", "admin"):
+            raise HTTPException(status_code=400, detail="Target executive not found/active")
+    await assign_lead(lead_id, target_user_id=body.assigned_to, by_user_id=user["id"])
     lead = await db.leads.find_one({"id": lead_id}, {"_id": 0})
     return lead
 
@@ -8050,19 +8063,53 @@ async def transfer_request(body: TransferRequestInput, user: dict = Depends(get_
 async def list_transfer_requests(user: dict = Depends(get_current_user), status: str = "pending",
                                  x_company: Optional[str] = Header(None, alias="X-Company")):
     query: Dict[str, Any] = {"status": status, "$and": [company_filter(_resolve_company(user, x_company))]}
-    if user["role"] == "executive":
-        query["from_user_id"] = user["id"]
+    if user["role"] != "admin":
+        # Requests I raised + requests for leads I own (I can decide those).
+        query["$or"] = [{"from_user_id": user["id"]}, {"current_assignee_id": user["id"]}]
     docs = await db.transfer_requests.find(query, {"_id": 0}).sort("created_at", -1).to_list(200)
-    return docs
+    # Show who the lead is (name / phone), not just an id. One indexed $in lookup.
+    lead_ids = list({d.get("lead_id") for d in docs if d.get("lead_id")})
+    lmap: Dict[str, dict] = {}
+    if lead_ids:
+        async for l in db.leads.find({"id": {"$in": lead_ids}},
+                                     {"_id": 0, "id": 1, "customer_name": 1, "phone": 1, "source": 1, "assigned_to": 1}):
+            lmap[l["id"]] = l
+    out = []
+    for d in docs:
+        l = lmap.get(d.get("lead_id")) or {}
+        owner = l.get("assigned_to") if d.get("status") == "pending" else d.get("current_assignee_id")
+        if d.get("status") == "pending":
+            d["current_assignee_id"] = owner
+            # the lead moved away from me meanwhile -> no longer mine to decide
+            if user["role"] != "admin" and d.get("from_user_id") != user["id"] and owner != user["id"]:
+                continue
+        d["lead_name"] = l.get("customer_name") or ""
+        d["lead_phone"] = l.get("phone") or ""
+        d["lead_source"] = l.get("source") or ""
+        d["can_decide"] = d.get("status") == "pending" and (
+            user["role"] == "admin" or (owner == user["id"] and d.get("from_user_id") != user["id"]))
+        out.append(d)
+    return out
+
+
+async def _transfer_decider(req: dict, user: dict):
+    """Admin, or the executive who currently owns the lead, may decide."""
+    if user["role"] == "admin":
+        return
+    lead = await db.leads.find_one({"id": req.get("lead_id")}, {"_id": 0, "assigned_to": 1})
+    if user["role"] != "executive" or not lead or lead.get("assigned_to") != user["id"] \
+            or req.get("from_user_id") == user["id"]:
+        raise HTTPException(status_code=403, detail="Only admin or the lead's current owner can decide this request")
 
 
 @api.post("/inbox/transfer-requests/{req_id}/approve")
-async def approve_transfer(req_id: str, admin: dict = Depends(require_admin)):
+async def approve_transfer(req_id: str, admin: dict = Depends(get_current_user)):
     req = await db.transfer_requests.find_one({"id": req_id}, {"_id": 0})
     if not req:
         raise HTTPException(status_code=404, detail="Request not found")
     if req["status"] != "pending":
         raise HTTPException(status_code=400, detail="Already processed")
+    await _transfer_decider(req, admin)
     await assign_lead(req["lead_id"], target_user_id=req["from_user_id"], by_user_id=admin["id"])
     await db.transfer_requests.update_one(
         {"id": req_id},
@@ -8072,7 +8119,13 @@ async def approve_transfer(req_id: str, admin: dict = Depends(require_admin)):
 
 
 @api.post("/inbox/transfer-requests/{req_id}/reject")
-async def reject_transfer(req_id: str, admin: dict = Depends(require_admin)):
+async def reject_transfer(req_id: str, admin: dict = Depends(get_current_user)):
+    req = await db.transfer_requests.find_one({"id": req_id}, {"_id": 0})
+    if not req:
+        raise HTTPException(status_code=404, detail="Request not found")
+    if req["status"] != "pending":
+        raise HTTPException(status_code=400, detail="Already processed")
+    await _transfer_decider(req, admin)
     await db.transfer_requests.update_one(
         {"id": req_id},
         {"$set": {"status": "rejected", "decided_at": iso(now_utc()), "decided_by": admin["id"]}},
