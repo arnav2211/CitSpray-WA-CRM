@@ -4309,6 +4309,7 @@ async def sync_call_batch(body: CallSyncBatchInput, user: dict = Depends(get_cur
             # Owner decision 2026-12-09: the admin phones are personal phones - lots of
             # non-business calls. Their calls sync only onto leads that already exist;
             # an unknown number never becomes a "New Call Lead" (executives unchanged).
+            await _mark_seen(_key)
             continue
         if not lead:
             lead_id = str(uuid.uuid4())
@@ -4348,6 +4349,12 @@ async def sync_call_batch(body: CallSyncBatchInput, user: dict = Depends(get_cur
         by_exec = bool(note_str or record.lead_status)  # the post-call popup = the executive's pick
         rep_start = _parse_call_dt(record.timestamp)
         existing = _find_same_call(rep_start, None, dur, existing_logs) if rep_start else None
+        if not existing:
+            # The 50 newest rows above can miss an older call on a busy number; without this
+            # exact check every re-sent report became a NEW row (one admin-phone call reached
+            # 19,355 copies, 1.14 million junk rows in all, found 2026-12-24).
+            existing = await db.call_logs.find_one(
+                {"phone": norm, "by_user_id": user["id"], "at": record.timestamp}, {"_id": 0})
 
         if existing:
             update_fields = _merge_call_report(existing, outcome, dur, by_exec, note_str, record.timestamp, None)
@@ -15320,6 +15327,7 @@ async def seed_data():
         await db.internal_messages.create_index([("agent_id", 1), ("lead_id", 1)])
         await db.admin_alerts.create_index("recipient_ids")
         await db.users.create_index("id")
+        await db.followups.create_index([("status", 1), ("due_at", 1)])
     except Exception as e:
         logger.warning(f"perf index creation failed: {e}")
     await db.wa_blocks.create_index([("company", 1), ("phone", 1)], unique=True)
