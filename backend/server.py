@@ -15373,6 +15373,8 @@ async def seed_data():
     await db.wa_calls.create_index("id", unique=True)
     await db.wa_calls.create_index([("status", 1), ("created_at", -1)])
     await db.ws_outbox.create_index("ts", expireAfterSeconds=300)
+    await db.daily_video_views.create_index([("user_id", 1), ("video_id", 1)])
+    await db.daily_videos.create_index([("date", -1)])
     try:
         await db.call_sync_seen.create_index("at", expireAfterSeconds=30 * 86400)
         await db.live_phone_calls.create_index([("user_id", 1), ("state", 1), ("started_at", -1)])
@@ -21668,6 +21670,28 @@ async def daily_video_today(user: dict = Depends(get_current_user), x_company: O
     if view.get("quiz_choice") is not None:
         out["quiz_answer"] = (v.get("quiz") or {}).get("answer")
     return {"video": out, "view": {k: view.get(k) for k in ("max_pct", "completed", "quiz_choice", "quiz_correct", "dismissed")}}
+
+
+@api.get("/daily-video/library")
+async def daily_video_library(user: dict = Depends(get_current_user), x_company: Optional[str] = Header(None, alias="X-Company")):
+    """Every video already shown (today and earlier), newest first, so anyone can rewatch."""
+    company = _resolve_company(user, x_company)
+    await _dv_today(company)   # make sure today's video is picked before listing
+    today = _ist_now().strftime("%Y-%m-%d")
+    vids = [v async for v in db.daily_videos.find(
+        {"deleted": {"$ne": True}, "date": {"$ne": None, "$lte": today}, "$and": [company_filter(company)]},
+        {"_id": 0}).sort("date", -1).limit(300)]
+    views = {w["video_id"]: w async for w in db.daily_video_views.find(
+        {"user_id": user["id"], "video_id": {"$in": [v["id"] for v in vids]}}, {"_id": 0})}
+    out = []
+    for v in vids:
+        w = views.get(v["id"]) or {}
+        o = _dv_public(v)
+        if w.get("quiz_choice") is not None:
+            o["quiz_answer"] = (v.get("quiz") or {}).get("answer")
+        o["view"] = {k: w.get(k) for k in ("max_pct", "completed", "quiz_choice", "quiz_correct")}
+        out.append(o)
+    return {"videos": out, "today": today}
 
 
 class DvProgress(BaseModel):

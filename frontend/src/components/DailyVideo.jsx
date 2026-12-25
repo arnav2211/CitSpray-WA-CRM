@@ -3,6 +3,7 @@ import { FilmStrip, Play, X, CheckCircle, XCircle } from "@phosphor-icons/react"
 import { api, errMsg } from "@/lib/api";
 import { toast } from "sonner";
 import { useAuth } from "@/context/AuthContext";
+import { Link } from "react-router-dom";
 
 /* Video of the Day: a short sales-training video for the executives.
    Optional - a strip under the top bar invites them; the CRM only records how much they
@@ -162,6 +163,7 @@ export default function DailyVideoStrip() {
         <button type="button" onClick={() => setOpen(true)} className="bg-white text-[#4C1D95] font-bold px-3 py-1 flex items-center gap-1 shrink-0">
           <Play size={14} weight="fill" /> {view.max_pct ? "Continue" : "Watch"}
         </button>
+        <Link to="/videos" className="underline opacity-90 hover:opacity-100 shrink-0 hidden sm:inline" data-testid="daily-video-all">Purane videos</Link>
         <button type="button" title="Hide for today" className="opacity-70 hover:opacity-100 shrink-0"
           onClick={() => { setHidden(true); api.post(`/daily-video/${v.id}/progress`, { pct: 0, dismissed: true }).catch(() => {}); }}>
           <X size={16} weight="bold" />

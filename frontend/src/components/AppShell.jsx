@@ -165,6 +165,7 @@ function pageTitle(path) {
   if (path.startsWith("/leaves")) return "Leaves";
   if (path.startsWith("/qa")) return "Internal Q&A";
   if (path.startsWith("/transfer-requests")) return "Reassign Requests";
+  if (path.startsWith("/videos")) return "Training Videos";
   if (path.startsWith("/payment-settings")) return "Payment Settings";
   return "Dashboard";
 }

@@ -223,6 +223,7 @@ export default function Sidebar({ mobileOpen = false, onClose }) {
               )}
               {!isAdmin && (
                 <>
+                  <Item to="/videos" icon={FilmStrip} testId="nav-videos" onNavigate={handleNavigate}>Training Videos</Item>
                   <Item to="/my-attendance" icon={Fingerprint} testId="nav-my-attendance" onNavigate={handleNavigate}>My Attendance</Item>
                   <Item to="/leaves" icon={CalendarCheck} testId="nav-leaves" onNavigate={handleNavigate}>My Leaves</Item>
                 </>

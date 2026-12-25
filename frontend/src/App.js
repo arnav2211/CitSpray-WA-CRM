@@ -35,6 +35,7 @@ import WinBack from "@/pages/WinBack";
 import MyAttendance from "@/pages/MyAttendance";
 import Documents from "@/pages/Documents";
 import DailyVideos from "@/pages/DailyVideos";
+import VideoLibrary from "@/pages/VideoLibrary";
 import DocApprovals from "@/pages/DocApprovals";
 import POS from "@/pages/POS";
 import SpecialCalling from "@/pages/SpecialCalling";
@@ -83,6 +84,7 @@ export default function App() {
               <Route path="/payment-settings" element={<Navigate to="/settings?section=payment" replace />} />
               <Route path="/payroll" element={<AdminOnly><PayrollPage /></AdminOnly>} />
               <Route path="/daily-videos" element={<AdminOnly><DailyVideos /></AdminOnly>} />
+              <Route path="/videos" element={<ExecutiveOrAdminOnly><VideoLibrary /></ExecutiveOrAdminOnly>} />
               <Route path="/doc-approvals" element={<AdminOnly><DocApprovals /></AdminOnly>} />
               <Route path="/leaves" element={<LeavesPage />} />
               <Route path="/my-attendance" element={<MyAttendance />} />
