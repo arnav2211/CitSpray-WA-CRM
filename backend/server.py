@@ -17072,6 +17072,22 @@ async def _process_one_call_recording() -> bool:
 
     async def _retry(why: str, minutes: float):
         attempts = int(doc.get("attempts") or 0) + 1
+        # The AI account itself is the problem (credit finished, quota, key): that is not this
+        # recording's fault. Keep the audio and keep trying for 7 days without using up its
+        # attempts, and tell the admins - on 25 Dec 2026 a credit gap of 5 hours lost 139 summaries.
+        if re.search(r"credits are depleted|prepayment|billing|quota|resource_exhausted|api key|permission_denied|\b429\b", why, re.I) \
+                and age_min <= 7 * 24 * 60:
+            await db.call_recordings.update_one({"id": rid}, {"$set": {
+                "status": "pending", "error": why[:300], "next_try_at": iso(now_utc() + timedelta(minutes=30))}})
+            try:
+                await create_system_alert(
+                    "ai_account_problem", "Call AI summaries are STOPPED",
+                    "The AI account is refusing requests (" + why[:140] + "). Recordings are being kept and will be "
+                    "summarised automatically once the Gemini account has credit again.",
+                    dedup_key="ai_account_problem:" + _ist_now().strftime("%Y-%m-%d"))
+            except Exception as e:
+                logger.warning(f"ai account alert failed: {e}")
+            return
         if attempts >= 10 or age_min > 48 * 60:
             await _call_rec_cleanup(doc)
             await db.call_recordings.update_one({"id": rid}, {"$set": {"status": "failed", "error": why[:300], "file": None}})
