@@ -3336,6 +3336,14 @@ async def list_leads(
         {"$addFields": {"_src_tier": {"$cond": [
             {"$or": [{"$eq": ["$source", "Excel Upload"]}, {"$eq": ["$is_backlog", True]}]}, 1, 0]}}},
         {"$sort": {"_src_tier": 1, "created_at": -1}},
+    ] if not (_cd and _cd.get("calling_data") is True) else [
+        {"$match": query},
+        # Calling Data: companies not called yet come first, then by priority (A, B, C)
+        # in the order they were loaded.
+        {"$addFields": {"_src_tier": {"$cond": [{"$ifNull": ["$last_call_at", False]}, 1, 0]}}},
+        {"$sort": {"_src_tier": 1, "cd_rank": 1, "created_at": -1}},
+    ]
+    pipeline += [
         {"$skip": safe_offset},
         {"$limit": safe_limit},
         {"$project": {"_id": 0, "raw_email_html": 0, "raw_email_text": 0, "_src_tier": 0}},
@@ -9318,19 +9326,29 @@ async def calling_data_import(body: CallingDataImportInput, user: dict = Depends
         pr = str(r.get("priority") or "")[:1].upper()
         tags = _normalize_tags([t for t in (_CD_PRIORITY_TAG.get(pr), r.get("segment")) if t])
         sort_at = iso(base - timedelta(seconds=i))
+        # priority first; inside a priority, earlier batches and earlier rows first
+        rank = {"A": 1, "B": 2, "C": 3}.get(pr, 4) * 10 ** 13 + int(base.timestamp()) * 1000 + min(i, 999)
         sd = {k: str(r.get(k))[:1000] for k in ("evidence", "pitch", "maps", "website", "crm_note", "list", "km") if r.get(k) not in (None, "")}
+        req = " | ".join(x for x in (str(r.get("pitch") or "").strip(), str(r.get("evidence") or "").strip()) if x)[:1500]
         existing = None
         for p in phones:
             existing = await _find_lead_by_phone(p, company=company)
             if existing:
                 break
         if existing:
-            await db.leads.update_one({"id": existing["id"]}, {
-                "$set": {"calling_data": True, "cd_priority": pr or None, "sort_at": sort_at, "source_data.calling_data": sd},
-                "$addToSet": {"tags": {"$each": tags}}})
+            sets = {"calling_data": True, "cd_priority": pr or None, "cd_rank": rank, "sort_at": sort_at, "source_data.calling_data": sd}
+            if str(existing.get("customer_name") or "").startswith("New Call Lead") or existing.get("source") == "Auto-Created":
+                # placeholder lead made by the calling app: give it the real company details
+                sets["customer_name"] = name[:200]
+                if req:
+                    sets["requirement"] = req
+                if r.get("address") or r.get("area"):
+                    sets["area"] = str(r.get("address") or r.get("area")).strip()
+                if r.get("area"):
+                    sets["city"] = str(r.get("area")).strip()
+            await db.leads.update_one({"id": existing["id"]}, {"$set": sets, "$addToSet": {"tags": {"$each": tags}}})
             moved += 1
             continue
-        req = " | ".join(x for x in (str(r.get("pitch") or "").strip(), str(r.get("evidence") or "").strip()) if x)[:1500]
         data = {
             "company": company, "customer_name": name[:200], "phone": phones[0], "phones": phones[1:],
             "requirement": req or "Calling data", "area": str(r.get("address") or r.get("area") or "").strip() or None,
@@ -9345,7 +9363,7 @@ async def calling_data_import(body: CallingDataImportInput, user: dict = Depends
             logger.warning(f"calling-data import: {name}: {e}")
             skipped += 1
             continue
-        await db.leads.update_one({"id": lead["id"]}, {"$set": {"sort_at": sort_at}})
+        await db.leads.update_one({"id": lead["id"]}, {"$set": {"sort_at": sort_at, "cd_rank": rank}})
         created += 1
     return {"created": created, "moved_existing": moved, "skipped": skipped}
 
