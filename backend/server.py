@@ -10689,152 +10689,193 @@ async def _send_export_catalogue_followup(lead: dict, to_phone: str, spanish: bo
         logger.exception(f"export catalogue follow-up failed: {e}")
 
 
-# ---- Bulk sesame oil campaign (CitSpray): "what do you make?" carousel -> rate form + catalogue ----
-SESAME_SEGMENTS = {"hair_oil": "Hair oil maker", "massage_oil": "Massage / spa oil maker", "nabhi_oil": "Nabhi oil brand",
-                   "cosmetics": "Cosmetics / soap maker", "ayurvedic": "Ayurvedic taila maker", "traders": "Trader / repacker"}
-SESAME_TEMPLATE = "sesame_segments_carousel"
-SESAME_IMG = "https://crm.mangalamagro.in/api/uploads/campaign/sesame_{}.jpg"
-_SESAME_FORM = {"under_50": "under 50 kg", "50_200": "50 to 200 kg", "200_1000": "200 kg to 1 ton", "1_5_ton": "1 to 5 tons",
-                "over_5_ton": "more than 5 tons", "essential": "essential oils", "fragrance": "fragrances",
-                "carrier": "castor / almond / coconut etc.", "menthol": "menthol / camphor", "other": "Other"}
+# ---- Bulk-oil carousel campaigns: "what do you make?" carousel -> rate form + catalogue ----
+# One entry per campaign. The quick-reply payload is "<KEY>:<segment>", so the tap tells us the line of business.
+_CAMP_QTY = {"under_50": "under 50 kg", "50_200": "50 to 200 kg", "200_1000": "200 kg to 1 ton", "1_5_ton": "1 to 5 tons",
+             "over_5_ton": "more than 5 tons", "essential": "essential oils", "fragrance": "fragrances",
+             "carrier": "castor / almond / coconut etc.", "menthol": "menthol / camphor", "other": "Other",
+             "g22": "22% grade", "g32": "32% grade", "g42": "42% grade", "not_sure": "grade not sure",
+             "chemicals": "other cleaning chemicals", "perfume": "phenyl / cleaner perfumes"}
+CAMPAIGNS: Dict[str, Dict[str, Any]] = {
+    "sesame": {
+        "company": "citspray", "product": "Sesame oil", "template": "sesame_segments_carousel", "lang": "en",
+        "img": "https://crm.mangalamagro.in/api/uploads/campaign/sesame_{}.jpg",
+        "segments": {"hair_oil": "Hair oil maker", "massage_oil": "Massage / spa oil maker", "nabhi_oil": "Nabhi oil brand",
+                     "cosmetics": "Cosmetics / soap maker", "ayurvedic": "Ayurvedic taila maker", "traders": "Trader / repacker"},
+        "preview": "[carousel] Bulk sesame oil - best rate and best quality. Select what you make: hair oil / massage oil / "
+                   "nabhi oil / cosmetics / Ayurvedic taila / trading (button: Get best rate)",
+        "catalogue_url": "https://crm.mangalamagro.in/api/media/4f8302c1279149f7b90ab19beee6cf56.pdf", "catalogue_name": "CitSpray_Catalogue.pdf",
+        "catalogue_caption": "Our full range: carrier oils, essential oils and fragrances. Tell us what else you use and we will quote that too.",
+    },
+    "pine": {
+        "company": "fragvansh", "product": "Pine oil", "template": "pine_segments_carousel", "lang": "en",
+        "img": "https://crm.mangalamagro.in/api/uploads/campaign/pine_{}.jpg",
+        "segments": {"phenyl": "Phenyl maker", "floor_cleaner": "Floor cleaner maker", "paint_putty": "Paint / putty maker",
+                     "detergent": "Soap / detergent unit", "home_care": "Home care brand", "traders": "Trader / repacker"},
+        "preview": "[carousel] Bulk pine oil - best rate and best quality. Select what you make: phenyl / floor cleaner / "
+                   "paint and putty / soap and detergent / home care / trading (button: Get best rate)",
+        "catalogue_url": "https://crm.mangalamagro.in/api/uploads/campaign/FragVansh-Catalogue.pdf", "catalogue_name": "FragVansh_Catalogue.pdf",
+        "catalogue_caption": "Our full range. Tell us what else you use and we will quote that too.",
+    },
+}
+SESAME_SEGMENTS = CAMPAIGNS["sesame"]["segments"]   # kept for older references
 
 
-def _sesame_to(lead: dict, from_phone: Optional[str]) -> str:
+def _camp_of_payload(payload: str) -> Optional[tuple]:
+    k, _, seg = str(payload or "").partition(":")
+    c = CAMPAIGNS.get(k.lower())
+    return (k.lower(), c, seg) if c and seg else None
+
+
+def _camp_to(lead: dict, from_phone: Optional[str]) -> str:
     fp = str(from_phone or "")
     return lead.get("active_wa_phone") or (("+" + fp) if fp and not fp.startswith("+") else fp) or lead.get("phone")
 
 
-async def send_sesame_carousel(lead: dict, user_id: Optional[str] = None) -> Dict[str, Any]:
-    """The six-card carousel template. Each card's button carries its segment, so the tap tells us what they make."""
+async def send_campaign_carousel(key: str, lead: dict, user_id: Optional[str] = None) -> Dict[str, Any]:
+    """The six-card carousel template. Each card's button carries its segment."""
+    c = CAMPAIGNS[key]
     to_phone = lead.get("active_wa_phone") or lead.get("phone")
     cards = [{"card_index": i, "components": [
-        {"type": "header", "parameters": [{"type": "image", "image": {"link": SESAME_IMG.format(k)}}]},
-        {"type": "button", "sub_type": "quick_reply", "index": "0", "parameters": [{"type": "payload", "payload": "SESAME:" + k}]}]}
-        for i, k in enumerate(SESAME_SEGMENTS)]
+        {"type": "header", "parameters": [{"type": "image", "image": {"link": c["img"].format(k)}}]},
+        {"type": "button", "sub_type": "quick_reply", "index": "0", "parameters": [{"type": "payload", "payload": key.upper() + ":" + k}]}]}
+        for i, k in enumerate(c["segments"])]
     api_result = await _wa_send_typed(to_phone, {"type": "template", "template": {
-        "name": SESAME_TEMPLATE, "language": {"code": "en"}, "components": [{"type": "carousel", "cards": cards}]}},
+        "name": c["template"], "language": {"code": c["lang"]}, "components": [{"type": "carousel", "cards": cards}]}},
         company=lead.get("company"))
-    await _record_sent_message(lead["id"], user_id, to_phone,
-                               "[carousel] Bulk sesame oil - best rate and best quality. Select what you make: hair oil / massage oil / "
-                               "nabhi oil / cosmetics / Ayurvedic taila / trading (button: Get best rate)", api_result,
-                               {"msg_type": "template", "template_name": SESAME_TEMPLATE, "auto": "sesame_campaign"},
+    await _record_sent_message(lead["id"], user_id, to_phone, c["preview"], api_result,
+                               {"msg_type": "template", "template_name": c["template"], "auto": key + "_campaign"},
                                {"local_id": None, "wamid": None, "preview": None})
     if api_result.get("status") != "failed":
-        await db.leads.update_one({"id": lead["id"]}, {"$set": {"sesame_carousel_sent_at": iso(now_utc())}})
+        await db.leads.update_one({"id": lead["id"]}, {"$set": {key + "_carousel_sent_at": iso(now_utc())}})
     return api_result
 
 
-async def _handle_sesame_tap(lead: dict, m: dict, from_phone: Optional[str] = None) -> None:
+async def _handle_campaign_tap(lead: dict, m: dict, from_phone: Optional[str] = None) -> None:
     """A card was tapped: the 24-hour window is open, so reply at once with the rate form (an
-    ordinary message, not a template) and the catalogue. Once per lead."""
-    payload = str((m.get("button") or {}).get("payload") or "")
-    if not payload.startswith("SESAME:"):
+    ordinary message, not a template) and the catalogue. Once per lead and campaign."""
+    hit = _camp_of_payload((m.get("button") or {}).get("payload"))
+    if not hit:
         return
-    seg = payload.split(":", 1)[1]
-    label = SESAME_SEGMENTS.get(seg, seg)
+    key, c, seg = hit
+    label = c["segments"].get(seg, seg)
     first = await db.leads.find_one_and_update(
-        {"id": lead["id"], "sesame_tap_at": {"$exists": False}},
-        {"$set": {"sesame_tap_at": iso(now_utc()), "sesame_segment": seg, "starred": True},
-         "$addToSet": {"tags": {"$each": _normalize_tags(["sesame - wants rate", label])}}})
+        {"id": lead["id"], key + "_tap_at": {"$exists": False}},
+        {"$set": {key + "_tap_at": iso(now_utc()), key + "_segment": seg, "starred": True},
+         "$addToSet": {"tags": {"$each": _normalize_tags([c["product"].lower() + " - wants rate", label])}}})
     if not first:
-        await db.leads.update_one({"id": lead["id"]}, {"$set": {"sesame_segment": seg},
+        await db.leads.update_one({"id": lead["id"]}, {"$set": {key + "_segment": seg},
                                                        "$addToSet": {"tags": {"$each": _normalize_tags([label])}}})
         return
-    to_phone = _sesame_to(lead, from_phone)
-    cfg = await db.system_settings.find_one({"key": "sesame_campaign"}, {"_id": 0}) or {}
+    to_phone = _camp_to(lead, from_phone)
+    cfg = await db.system_settings.find_one({"key": key + "_campaign"}, {"_id": 0}) or {}
     if cfg.get("flow_id"):
         body = ("Thank you. To quote our best rate for you, tell us your monthly quantity. It takes 20 seconds.\n\n"
                 "Or just reply here with your requirement and our team will call you.")
         res = await wa_send_interactive(to_phone, {"type": "flow", "body": {"text": body}, "action": {"name": "flow", "parameters": {
-            "flow_message_version": "3", "flow_token": "sesame:" + lead["id"], "flow_id": cfg["flow_id"],
+            "flow_message_version": "3", "flow_token": key + ":" + lead["id"], "flow_id": cfg["flow_id"],
             "flow_cta": "Get best rate", "flow_action": "navigate", "flow_action_payload": {"screen": "RATE"}}}},
             company=lead.get("company"))
         await _record_sent_message(lead["id"], None, to_phone, "[form: Get best rate] " + body, res,
-                                   {"msg_type": "interactive", "auto": "sesame_form"}, {"local_id": None, "wamid": None, "preview": None})
-    cap = "Our full range: carrier oils, essential oils and fragrances. Tell us what else you use and we will quote that too."
-    res = await wa_send_media(to_phone=to_phone, media_type="document", url=EXPORT_CATALOGUE_URL, caption=cap,
-                              filename="CitSpray_Catalogue.pdf", company=lead.get("company"))
-    await _record_sent_message(lead["id"], None, to_phone, f"[document: CitSpray_Catalogue.pdf] {cap}", res,
-                               {"media_type": "document", "media_url": EXPORT_CATALOGUE_URL, "filename": "CitSpray_Catalogue.pdf",
-                                "auto": "sesame_catalogue"}, {"local_id": None, "wamid": None, "preview": None})
+                                   {"msg_type": "interactive", "auto": key + "_form"}, {"local_id": None, "wamid": None, "preview": None})
+    if c.get("catalogue_url"):
+        res = await wa_send_media(to_phone=to_phone, media_type="document", url=c["catalogue_url"], caption=c["catalogue_caption"],
+                                  filename=c["catalogue_name"], company=lead.get("company"))
+        await _record_sent_message(lead["id"], None, to_phone, f"[document: {c['catalogue_name']}] {c['catalogue_caption']}", res,
+                                   {"media_type": "document", "media_url": c["catalogue_url"], "filename": c["catalogue_name"],
+                                    "auto": key + "_catalogue"}, {"local_id": None, "wamid": None, "preview": None})
     try:
-        await create_system_alert("sesame_interest", f"Sesame oil: {lead.get('customer_name')} wants the rate",
-                                  f"{lead.get('customer_name')} ({label}) tapped 'Get best rate' on the sesame carousel. Call them now.",
-                                  dedup_key="sesame_tap:" + lead["id"], silent=True)
+        await create_system_alert(key + "_interest", f"{c['product']}: {lead.get('customer_name')} wants the rate",
+                                  f"{lead.get('customer_name')} ({label}) tapped 'Get best rate' on the {c['product'].lower()} carousel. Call them now.",
+                                  dedup_key=key + "_tap:" + lead["id"], silent=True)
     except Exception:
         pass
 
 
-def _sesame_form_parse(ia: dict) -> Optional[dict]:
+def _camp_form_parse(ia: dict) -> Optional[dict]:
     try:
         d = json.loads(((ia or {}).get("nfm_reply") or {}).get("response_json") or "{}")
     except Exception:
         return None
-    if not str(d.get("flow_token") or "").startswith("sesame:"):
+    key = str(d.get("flow_token") or "").partition(":")[0]
+    c = CAMPAIGNS.get(key)
+    if not c:
         return None
-    other = d.get("other") if isinstance(d.get("other"), list) else ([d.get("other")] if d.get("other") else [])
-    return {"make": SESAME_SEGMENTS.get(str(d.get("make") or ""), _SESAME_FORM.get(str(d.get("make") or ""), str(d.get("make") or ""))),
-            "qty": _SESAME_FORM.get(str(d.get("qty") or ""), str(d.get("qty") or "")),
-            "other": [_SESAME_FORM.get(str(x), str(x)) for x in other], "city": str(d.get("city") or "").strip()[:80]}
+
+    def lst(v):
+        return [_CAMP_QTY.get(str(x), str(x)) for x in (v if isinstance(v, list) else ([v] if v else []))]
+    mk = str(d.get("make") or "")
+    return {"key": key, "product": c["product"], "make": c["segments"].get(mk, _CAMP_QTY.get(mk, mk)),
+            "qty": _CAMP_QTY.get(str(d.get("qty") or ""), str(d.get("qty") or "")),
+            "grade": lst(d.get("grade")), "other": lst(d.get("other")), "city": str(d.get("city") or "").strip()[:80]}
 
 
-def _sesame_form_text(f: dict) -> str:
-    return (f"[form filled] Makes: {f['make']} | Sesame oil per month: {f['qty']}"
+def _camp_form_text(f: dict) -> str:
+    return (f"[form filled] Makes: {f['make']} | {f['product']} per month: {f['qty']}"
+            + (f" | Grade: {', '.join(f['grade'])}" if f["grade"] else "")
             + (f" | Also buys: {', '.join(f['other'])}" if f["other"] else "") + (f" | City: {f['city']}" if f["city"] else ""))
 
 
-async def _handle_sesame_form(lead: dict, ia: dict, from_phone: Optional[str] = None) -> None:
-    f = _sesame_form_parse(ia)
+async def _handle_campaign_form(lead: dict, ia: dict, from_phone: Optional[str] = None) -> None:
+    f = _camp_form_parse(ia)
     if not f:
         return
-    line = _sesame_form_text(f).replace("[form filled] ", "Sesame oil form: ")
-    sets: Dict[str, Any] = {"sesame_form": f, "sesame_form_at": iso(now_utc()), "starred": True,
+    key = f["key"]
+    line = _camp_form_text(f).replace("[form filled] ", f"{f['product']} form: ")
+    sets: Dict[str, Any] = {key + "_form": f, key + "_form_at": iso(now_utc()), "starred": True,
                             "requirement": (line + " || " + str(lead.get("requirement") or ""))[:1500]}
     if f["city"] and not lead.get("city"):
         sets["city"] = f["city"]
-    await db.leads.update_one({"id": lead["id"]}, {"$set": sets, "$addToSet": {"tags": {"$each": _normalize_tags(["sesame - form filled"])}}})
-    to_phone = _sesame_to(lead, from_phone)
+    await db.leads.update_one({"id": lead["id"]}, {"$set": sets,
+                                                   "$addToSet": {"tags": {"$each": _normalize_tags([f["product"].lower() + " - form filled"])}}})
+    to_phone = _camp_to(lead, from_phone)
     body = "Thank you. Our team will call you shortly with the best rate for your quantity."
     res = await wa_send_text(to_phone, body, company=lead.get("company"))
-    await _record_sent_message(lead["id"], None, to_phone, body, res, {"auto": "sesame_form_thanks"},
+    await _record_sent_message(lead["id"], None, to_phone, body, res, {"auto": key + "_form_thanks"},
                                {"local_id": None, "wamid": None, "preview": None})
     try:
-        await create_system_alert("sesame_interest", f"Sesame oil: {lead.get('customer_name')} sent their quantity",
+        await create_system_alert(key + "_interest", f"{f['product']}: {lead.get('customer_name')} sent their quantity",
                                   f"{lead.get('customer_name')}: {line}. Call them now with the rate.",
-                                  dedup_key="sesame_form:" + lead["id"], silent=True)
+                                  dedup_key=key + "_form:" + lead["id"], silent=True)
     except Exception:
         pass
 
 
-class SesameSendInput(BaseModel):
+class CampaignSendInput(BaseModel):
     lead_ids: Optional[List[str]] = None
     tag: Optional[str] = None
+    calling_data: bool = False      # admin: everyone on the Calling Data page
     limit: int = 50
     resend: bool = False
 
 
-@api.post("/campaigns/sesame/send")
-async def sesame_campaign_send(body: SesameSendInput, user: dict = Depends(get_current_user),
-                               x_company: Optional[str] = Header(None, alias="X-Company")):
-    """Send the sesame carousel. Admin: a list of leads or everyone carrying a tag (capped per call).
-    Executive: only to their own leads, one or a few at a time (e.g. right after a call)."""
-    if user["role"] not in ("admin", "executive"):
-        raise HTTPException(status_code=403, detail="Not allowed")
+@api.post("/campaigns/{key}/send")
+async def campaign_send(key: str, body: CampaignSendInput, user: dict = Depends(get_current_user),
+                        x_company: Optional[str] = Header(None, alias="X-Company")):
+    """Send a campaign carousel. Admin: a list of leads, everyone carrying a tag, or the whole Calling Data
+    page (capped per call). Executive: only their own leads (e.g. right after a call)."""
+    c = CAMPAIGNS.get(key)
+    if not c or user["role"] not in ("admin", "executive"):
+        raise HTTPException(status_code=404 if not c else 403, detail="Not allowed")
     company = _resolve_company(user, x_company)
+    if normalize_company(company) != c["company"]:
+        raise HTTPException(status_code=400, detail=f"This campaign belongs to {c['company']}")
     q: Dict[str, Any] = {"$and": [company_filter(company)]}
     if body.lead_ids:
-        q["id"] = {"$in": body.lead_ids[:200]}
+        q["id"] = {"$in": body.lead_ids[:300]}
     elif body.tag and user["role"] == "admin":
         q["tags"] = {"$in": _normalize_tags([body.tag])}
+    elif body.calling_data and user["role"] == "admin":
+        q["calling_data"] = True
     else:
-        raise HTTPException(status_code=400, detail="Give lead_ids (or a tag, admin only)")
+        raise HTTPException(status_code=400, detail="Give lead_ids (or a tag / calling_data, admin only)")
     if user["role"] == "executive":
         q["assigned_to"] = user["id"]
     if not body.resend:
-        q["sesame_carousel_sent_at"] = {"$exists": False}
+        q[key + "_carousel_sent_at"] = {"$exists": False}
     sent = failed = skipped = 0
     errors: List[str] = []
-    cap = max(1, min(int(body.limit or 50), 100))
+    cap = max(1, min(int(body.limit or 50), 250))
     async for lead in db.leads.find(q, {"_id": 0}).limit(cap * 3):
         if sent + failed >= cap:
             break
@@ -10842,7 +10883,7 @@ async def sesame_campaign_send(body: SesameSendInput, user: dict = Depends(get_c
         if len(ph) < 10 or lead.get("wa_blocked"):
             skipped += 1
             continue
-        res = await send_sesame_carousel(lead, user["id"])
+        res = await send_campaign_carousel(key, lead, user["id"])
         if res.get("status") == "failed":
             failed += 1
             if len(errors) < 3:
@@ -12799,8 +12840,9 @@ async def _handle_wa_webhook(request: Request, company: str):
                     elif msg_type == "button":
                         body_text = f"[button reply] {(m.get('button') or {}).get('text','')}"
                         _sp = str((m.get("button") or {}).get("payload") or "")
-                        if _sp.startswith("SESAME:"):
-                            body_text += " - " + SESAME_SEGMENTS.get(_sp.split(":", 1)[1], _sp.split(":", 1)[1])
+                        _ch = _camp_of_payload(_sp)
+                        if _ch:
+                            body_text += " - " + _ch[1]["segments"].get(_ch[2], _ch[2])
                     elif msg_type == "interactive":
                         ia = m.get("interactive") or {}
                         ia_type = ia.get("type")
@@ -12808,8 +12850,8 @@ async def _handle_wa_webhook(request: Request, company: str):
                             body_text = f"[button] {(ia.get('button_reply') or {}).get('title','')}".strip()
                         elif ia_type == "list_reply":
                             body_text = f"[list] {(ia.get('list_reply') or {}).get('title','')}".strip()
-                        elif ia_type == "nfm_reply" and _sesame_form_parse(ia):
-                            body_text = _sesame_form_text(_sesame_form_parse(ia))
+                        elif ia_type == "nfm_reply" and _camp_form_parse(ia):
+                            body_text = _camp_form_text(_camp_form_parse(ia))
                         elif ia_type == "call_permission_reply":
                             _ok = ((ia.get("call_permission_reply") or {}).get("response") == "accept")
                             body_text = "📞 Allowed WhatsApp calls" if _ok else "📞 Declined WhatsApp calls"
@@ -12973,9 +13015,9 @@ async def _handle_wa_webhook(request: Request, company: str):
                         except Exception as _e:
                             logger.exception(f"Export catalogue button failed: {_e}")
                         try:
-                            await _handle_sesame_tap(lead, m, from_phone)
+                            await _handle_campaign_tap(lead, m, from_phone)
                         except Exception as _e:
-                            logger.exception(f"Sesame carousel tap failed: {_e}")
+                            logger.exception(f"Campaign carousel tap failed: {_e}")
 
                     # ---- Attendance-aware urgent reassign ----
                     # Customer messaged, but the assigned exec is on leave / never
@@ -13044,9 +13086,9 @@ async def _handle_wa_webhook(request: Request, company: str):
                     # ---- Flow engine dispatch (interactive replies) ----
                     if msg_type == "interactive" and (m.get("interactive") or {}).get("type") == "nfm_reply":
                         try:
-                            await _handle_sesame_form(lead, m.get("interactive") or {}, from_phone)
+                            await _handle_campaign_form(lead, m.get("interactive") or {}, from_phone)
                         except Exception as e:
-                            logger.exception(f"Sesame form failed: {e}")
+                            logger.exception(f"Campaign form failed: {e}")
                     if msg_type == "interactive":
                         try:
                             flow_res = await handle_flow_inbound(from_phone or "", m.get("interactive") or {}, lead)
