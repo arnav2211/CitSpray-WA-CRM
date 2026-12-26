@@ -10738,13 +10738,19 @@ SESAME_SEGMENTS = CAMPAIGNS["sesame"]["segments"]   # kept for older references
 
 
 def _campaign_components(template_name: str) -> Optional[List[Dict[str, Any]]]:
-    for key, c in CAMPAIGNS.items():
-        if template_name == c["template"]:
-            return [{"type": "carousel", "cards": [{"card_index": i, "components": [
-                {"type": "header", "parameters": [{"type": "image", "image": {"link": c["img"].format(k)}}]},
-                {"type": "button", "sub_type": "quick_reply", "index": "0",
-                 "parameters": [{"type": "payload", "payload": key.upper() + ":" + k}]}]} for i, k in enumerate(c["cards"])]}]
-    return None
+    # first versions (cards = lines of business) stay sendable from the template list
+    old = {"sesame_segments_carousel": ("sesame", "https://crm.mangalamagro.in/api/uploads/campaign/sesame_{}.jpg",
+                                        ["hair_oil", "massage_oil", "nabhi_oil", "cosmetics", "ayurvedic", "traders"]),
+           "pine_segments_carousel": ("pine", "https://crm.mangalamagro.in/api/uploads/campaign/pine_{}.jpg",
+                                      ["phenyl", "floor_cleaner", "paint_putty", "detergent", "home_care", "traders"])}
+    hit = old.get(template_name) or next(((k, c["img"], c["cards"]) for k, c in CAMPAIGNS.items() if template_name == c["template"]), None)
+    if not hit:
+        return None
+    key, img, cards = hit
+    return [{"type": "carousel", "cards": [{"card_index": i, "components": [
+        {"type": "header", "parameters": [{"type": "image", "image": {"link": img.format(k)}}]},
+        {"type": "button", "sub_type": "quick_reply", "index": "0",
+         "parameters": [{"type": "payload", "payload": key.upper() + ":" + k}]}]} for i, k in enumerate(cards)]}]
 
 
 def _camp_of_payload(payload: str) -> Optional[tuple]:
