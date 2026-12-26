@@ -99,7 +99,8 @@ function FollowupChip({ lead }) {
 
 // `international` = the International section (sidebar): same list, scoped to
 // international leads, with the team panel, tabs and manual entry on top.
-export default function Leads({ international = false }) {
+// `callingData` = the Calling Data section (Fragvansh): prospect lists loaded for cold calling.
+export default function Leads({ international = false, callingData = false }) {
   const [showMobileFilters, setShowMobileFilters] = useState(false);
   const { user } = useAuth();
   const { isFragvansh } = useCompany();
@@ -159,6 +160,7 @@ export default function Leads({ international = false }) {
           last_order_before: /^\d+$/.test(lastOrderFilter) ? monthsAgoISO(Number(lastOrderFilter)) : undefined,
           tags: tagFilter.length ? tagFilter.join(",") : undefined,
           intl: international ? intlTab : undefined,
+          cdata: callingData ? "only" : (international ? undefined : "exclude"),
           country: international && countryFilter ? countryFilter : undefined,
           paginate: true,
           limit: pageSize,
@@ -249,8 +251,8 @@ export default function Leads({ international = false }) {
     <div className="p-4 md:p-8 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
-          <div className="text-[10px] uppercase tracking-widest text-gray-500 font-bold">{international ? "International" : "Pipeline"}</div>
-          <h1 className="font-chivo font-black text-2xl md:text-4xl">{international ? "International Leads" : "All Leads"} <span className="text-gray-400">[{total}]</span></h1>
+          <div className="text-[10px] uppercase tracking-widest text-gray-500 font-bold">{international ? "International" : callingData ? "Cold calling" : "Pipeline"}</div>
+          <h1 className="font-chivo font-black text-2xl md:text-4xl">{international ? "International Leads" : callingData ? "Calling Data" : "All Leads"} <span className="text-gray-400">[{total}]</span></h1>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
           <button

@@ -2976,6 +2976,16 @@ async def _intl_member_state(u: dict) -> dict:
     return {"code": code, "label": label, "receiving": receiving}
 
 
+def _cdata_clause(cdata: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Calling Data section: "only" = its own pages, "exclude" = the main Leads / WhatsApp pages."""
+    t = (cdata or "").strip().lower()
+    if t == "only":
+        return {"calling_data": True}
+    if t == "exclude":
+        return {"calling_data": {"$ne": True}}
+    return None
+
+
 def _intl_list_clause(tab: Optional[str]) -> Optional[Dict[str, Any]]:
     """/leads filter for the International page tabs."""
     t = (tab or "").strip().lower()
@@ -3123,6 +3133,10 @@ async def _create_lead_internal(data: dict, by_user_id: Optional[str] = None) ->
         "is_backlog": bool(data.get("_is_backlog")),
         "enquiries": [initial_enquiry],
     }
+    if data.get("calling_data"):
+        # Calling Data section (Fragvansh): prospect lists loaded for cold calling
+        lead["calling_data"] = True
+        lead["cd_priority"] = (str(data.get("cd_priority") or "")[:1].upper() or None)
     if _intl_ch:
         lead["international"] = True
         lead["intl_channel"] = _intl_ch
@@ -3215,6 +3229,7 @@ async def list_leads(
     tags: Optional[str] = None,  # comma-separated; matches leads carrying ANY of them
     lead_type: Optional[str] = None,  # e.g. "im_buylead" = IndiaMART buy leads only
     intl: Optional[str] = None,       # International page tab: all|scraper|manual|waiting
+    cdata: Optional[str] = None,      # Calling Data section: only | exclude
     country: Optional[str] = None,
     reassigned: Optional[bool] = None,  # only leads that moved between people (dashboard link)
     past_customers: Optional[bool] = None,     # leads that have ordered before (old sheets or OMS)
@@ -3259,6 +3274,9 @@ async def list_leads(
     _ic = _intl_list_clause(intl)
     if _ic:
         query["$and"].append(_ic)
+    _cd = _cdata_clause(cdata)
+    if _cd:
+        query["$and"].append(_cd)
     if country:
         query["country"] = country
     if last_call_outcome:
@@ -7465,7 +7483,7 @@ def _slim_enquiry_history(ld: dict, limit: int = 10) -> List[Dict[str, Any]]:
 
 # Lead fields the chat panel shows for reference (enquiry type, GST, labels...).
 _CHAT_EXTRA_FIELDS = ["enquiry_type", "gst_no", "emails", "tags", "country", "company", "aliases",
-                      "international", "intl_channel", "ai_profile",
+                      "international", "intl_channel", "ai_profile", "calling_data", "cd_priority",
                       "last_enquiry_at", "last_enquiry_source", "justdial_profile_url",
                       "last_call_at", "last_call_outcome",
                       "wa_blocked", "wa_block_pending", "wa_blocked_by_name",
@@ -7474,7 +7492,7 @@ _CHAT_EXTRA_FIELDS = ["enquiry_type", "gst_no", "emails", "tags", "country", "co
 
 
 @api.get("/inbox/sources")
-async def inbox_sources(user: dict = Depends(get_current_user), intl: Optional[str] = None,
+async def inbox_sources(user: dict = Depends(get_current_user), intl: Optional[str] = None, cdata: Optional[str] = None,
                         x_company: Optional[str] = Header(None, alias="X-Company")):
     """Lead sources that have WhatsApp chats (for the /chat Source filter), biggest first."""
     if user["role"] == "data_entry":
@@ -7487,6 +7505,8 @@ async def inbox_sources(user: dict = Depends(get_current_user), intl: Optional[s
         match["$and"].append({"international": {"$ne": True}})
     elif intl:
         match["$and"].append({"international": True})
+    if _cdata_clause(cdata):
+        match["$and"].append(_cdata_clause(cdata))
     out = []
     async for r in db.leads.aggregate([{"$match": match}, {"$group": {"_id": "$source", "n": {"$sum": 1}}}, {"$sort": {"n": -1}}]):
         if r["_id"]:
@@ -7510,6 +7530,7 @@ async def list_conversations(
     lead_type: Optional[str] = None,  # e.g. "im_buylead" = IndiaMART buy leads only
     source: Optional[str] = None,     # lead source, e.g. "Justdial", "India Outreach"
     intl: Optional[str] = None,       # International WhatsApp inbox: all|scraper|manual; "exclude" = main inbox
+    cdata: Optional[str] = None,      # Calling Data inbox: only | exclude
     country: Optional[str] = None,    # International inbox: show one country only
     x_company: Optional[str] = Header(None, alias="X-Company"),
 ):
@@ -7552,6 +7573,8 @@ async def list_conversations(
         _ic = _intl_list_clause(intl)
         if _ic:
             query["$and"].append(_ic)
+    if _cdata_clause(cdata):
+        query["$and"].append(_cdata_clause(cdata))
     if not include_all:
         query["has_whatsapp"] = True
     _phone_search = False
@@ -9259,6 +9282,72 @@ async def ingest_gmaps(body: GmapsIngestInput, request: Request):
         "skipped_no_phone": skipped_no_phone,
         "lead_ids": created_ids,
     }
+
+
+class CallingDataImportInput(BaseModel):
+    assigned_to: str
+    rows: List[Dict[str, Any]]
+
+
+_CD_PRIORITY_TAG = {"A": "A - confirmed maker", "B": "B - probable buyer", "C": "C - check first"}
+
+
+@api.post("/calling-data/import")
+async def calling_data_import(body: CallingDataImportInput, user: dict = Depends(require_admin),
+                              x_company: Optional[str] = Header(None, alias="X-Company")):
+    """Load prospect companies as normal leads of the Calling Data section (Fragvansh).
+    Rows come in priority order: the first row ends up on top of the list.
+    A phone already in the company's book is not duplicated: that lead is moved into the
+    section (keeps its chats, calls and notes). No welcome message is sent on load."""
+    company = _resolve_company(user, x_company)
+    who = await db.users.find_one({"id": body.assigned_to, "active": True}, {"_id": 0, "id": 1})
+    if not who:
+        raise HTTPException(status_code=400, detail="assigned_to user not found")
+    base = now_utc()
+    created = moved = skipped = 0
+    for i, r in enumerate(body.rows[:2000]):
+        phones = []
+        for p in r.get("phones") or []:
+            n = normalize_phone_display(str(p))
+            if n and len(_normalize_phone(n)) >= 10 and n not in phones:
+                phones.append(n)
+        name = str(r.get("name") or "").strip()
+        if not phones or not name:
+            skipped += 1
+            continue
+        pr = str(r.get("priority") or "")[:1].upper()
+        tags = _normalize_tags([t for t in (_CD_PRIORITY_TAG.get(pr), r.get("segment")) if t])
+        sort_at = iso(base - timedelta(seconds=i))
+        sd = {k: str(r.get(k))[:1000] for k in ("evidence", "pitch", "maps", "website", "crm_note", "list", "km") if r.get(k) not in (None, "")}
+        existing = None
+        for p in phones:
+            existing = await _find_lead_by_phone(p, company=company)
+            if existing:
+                break
+        if existing:
+            await db.leads.update_one({"id": existing["id"]}, {
+                "$set": {"calling_data": True, "cd_priority": pr or None, "sort_at": sort_at, "source_data.calling_data": sd},
+                "$addToSet": {"tags": {"$each": tags}}})
+            moved += 1
+            continue
+        req = " | ".join(x for x in (str(r.get("pitch") or "").strip(), str(r.get("evidence") or "").strip()) if x)[:1500]
+        data = {
+            "company": company, "customer_name": name[:200], "phone": phones[0], "phones": phones[1:],
+            "requirement": req or "Calling data", "area": str(r.get("address") or r.get("area") or "").strip() or None,
+            "city": str(r.get("area") or "").strip() or None, "state": str(r.get("state") or "Chhattisgarh"),
+            "source": "Calling Data", "tags": tags, "source_data": {"calling_data": sd, "maps_url": r.get("maps"), "website": r.get("website")},
+            "dedup_hash": _lead_dedup_hash(name, None, phones[0]), "assigned_to": who["id"],
+            "calling_data": True, "cd_priority": pr, "_suppress_auto_welcome": True,
+        }
+        try:
+            lead = await _create_lead_internal(data, by_user_id=user["id"])
+        except Exception as e:
+            logger.warning(f"calling-data import: {name}: {e}")
+            skipped += 1
+            continue
+        await db.leads.update_one({"id": lead["id"]}, {"$set": {"sort_at": sort_at}})
+        created += 1
+    return {"created": created, "moved_existing": moved, "skipped": skipped}
 
 
 class IntlGmapsIngestInput(BaseModel):
@@ -12793,7 +12882,7 @@ async def _redistribute_after_hours_leads():
     # Anything to move at all? (cheap check before counting attendance)
     pending = await db.leads.count_documents({
         "assigned_after_hours": True, "status": "new",
-        "opened_at": None, "assigned_to": {"$ne": None}, "international": {"$ne": True}})
+        "opened_at": None, "assigned_to": {"$ne": None}, "international": {"$ne": True}, "calling_data": {"$ne": True}})
     if not pending:
         return
     execs = await db.users.find(
@@ -12813,7 +12902,7 @@ async def _redistribute_after_hours_leads():
     moved = 0
     cursor = db.leads.find({
         "assigned_after_hours": True, "status": "new",
-        "opened_at": None, "assigned_to": {"$ne": None}, "international": {"$ne": True},
+        "opened_at": None, "assigned_to": {"$ne": None}, "international": {"$ne": True}, "calling_data": {"$ne": True},
     }, {"_id": 0, "id": 1, "assigned_to": 1, "company": 1}).sort("created_at", 1).limit(200)
     async for lead in cursor:
         chosen = await pick_next_executive(company=lead.get("company"))
@@ -15396,6 +15485,8 @@ async def seed_data():
     # International team: per-day equal-share counts + the waiting queue
     await db.leads.create_index([("intl_channel", 1), ("intl_assigned_at", 1)], name="intl_assign_counts",
                                 partialFilterExpression={"international": True})
+    await db.leads.create_index([("company", 1), ("assigned_to", 1), ("sort_at", -1)], name="calling_data_list",
+                                partialFilterExpression={"calling_data": True})
     await db.leads.create_index([("intl_pending", 1), ("created_at", 1)], name="intl_waiting",
                                 partialFilterExpression={"intl_pending": True})
     await db.chat_flows.create_index("is_active")

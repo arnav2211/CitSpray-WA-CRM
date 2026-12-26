@@ -90,7 +90,9 @@ function chatSourceParams(v) {
   return {};
 }
 
-export default function Chat({ international = false }) {
+// `callingData` = the Calling Data WhatsApp inbox (Fragvansh): only the prospect-list leads,
+// including the ones that have no WhatsApp chat yet.
+export default function Chat({ international = false, callingData = false }) {
   const { user } = useAuth();
   const navTo = useNavigate();
   const [params, setParams] = useSearchParams();
@@ -110,8 +112,8 @@ export default function Chat({ international = false }) {
   const [chatSources, setChatSources] = useState([]);
   useEffect(() => {
     if (international) return;
-    api.get("/inbox/sources", { params: { intl: "exclude" } }).then(({ data }) => setChatSources(data || [])).catch(() => {});
-  }, [international]);
+    api.get("/inbox/sources", { params: { intl: "exclude", cdata: callingData ? "only" : "exclude" } }).then(({ data }) => setChatSources(data || [])).catch(() => {});
+  }, [international, callingData]);
   const [filterStatus, setFilterStatus] = useState("");
   const [filterAssignee, setFilterAssignee] = useState(params.get("agent") || "");
   const [filterCountry, setFilterCountry] = useState("");
@@ -194,7 +196,8 @@ export default function Chat({ international = false }) {
           starred: filterStarred ? true : undefined,
           ...chatSourceParams(filterSource),
           intl: international ? "all" : "exclude",
-          include_all: international ? true : undefined,
+          cdata: callingData ? "only" : (international ? undefined : "exclude"),
+          include_all: (international || callingData) ? true : undefined,
           limit: PAGE_SIZE,
           offset: nextOffset,
         },
@@ -242,7 +245,8 @@ export default function Chat({ international = false }) {
           starred: filterStarred ? true : undefined,
           ...chatSourceParams(filterSource),
           intl: international ? "all" : "exclude",
-          include_all: international ? true : undefined,
+          cdata: callingData ? "only" : (international ? undefined : "exclude"),
+          include_all: (international || callingData) ? true : undefined,
           limit: PAGE_SIZE,
           offset: 0,
         },
@@ -389,6 +393,11 @@ export default function Chat({ international = false }) {
     if (international || !activeConv?.international) return;
     navTo(`/international/chat?${params.toString()}`, { replace: true });
   }, [international, activeConv?.international]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Same for a Calling Data lead opened in the main inbox.
+  useEffect(() => {
+    if (callingData || international || !activeConv?.calling_data) return;
+    navTo(`/calling-data/chat?${params.toString()}`, { replace: true });
+  }, [callingData, international, activeConv?.calling_data]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Team list for the admin "assign to" choice in the International add-lead form
   const [intlMembers, setIntlMembers] = useState([]);
@@ -417,10 +426,10 @@ export default function Chat({ international = false }) {
         <div className="border-b border-gray-200 px-4 py-3 flex items-center justify-between">
           <div>
             <div className="text-[10px] uppercase tracking-widest text-gray-500 font-bold flex items-center gap-1">
-              {international ? <><Globe size={11} /> International</> : "Inbox"}
+              {international ? <><Globe size={11} /> International</> : callingData ? "Calling Data" : "Inbox"}
             </div>
             <div className="font-chivo font-bold text-lg leading-none mt-0.5">
-              {international ? "WhatsApp" : "Chats"} {totalUnread > 0 && <span className="ml-1 inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 bg-[#25D366] text-white text-xs font-bold">{totalUnread}</span>}
+              {(international || callingData) ? "WhatsApp" : "Chats"} {totalUnread > 0 && <span className="ml-1 inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 bg-[#25D366] text-white text-xs font-bold">{totalUnread}</span>}
             </div>
           </div>
           <div className="flex items-center gap-1">

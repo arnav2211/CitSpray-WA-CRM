@@ -16,7 +16,7 @@ export default function AppShell() {
   const navigate = useNavigate();
   const { user, isAttendanceLocked, refresh, logout } = useAuth();
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const onChat = loc.pathname.startsWith("/chat") || loc.pathname.startsWith("/international/chat");
+  const onChat = loc.pathname.startsWith("/chat") || loc.pathname.startsWith("/international/chat") || loc.pathname.startsWith("/calling-data/chat");
 
   useEffect(() => {
     if (user && user.username !== "scanner" && user.role === "data_entry" && loc.pathname !== "/data-entry" && loc.pathname !== "/my-attendance") {
@@ -146,6 +146,8 @@ function pageTitle(path) {
   if (path.startsWith("/promises")) return "Promises";
   if (path.startsWith("/winback")) return "Win-back calls";
   if (path.startsWith("/special-calling")) return "Special calling";
+  if (path.startsWith("/calling-data/chat")) return "Calling Data WhatsApp";
+  if (path.startsWith("/calling-data")) return "Calling Data";
   if (path.startsWith("/international/chat")) return "International WhatsApp";
   if (path.startsWith("/international")) return "International";
   if (path.startsWith("/chatflows")) return "Chatbot Flows";

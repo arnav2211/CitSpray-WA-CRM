@@ -196,6 +196,12 @@ export default function Sidebar({ mobileOpen = false, onClose }) {
               <Item to="/dashboard" icon={ChartBar} testId="nav-dashboard" onNavigate={handleNavigate}>Dashboard</Item>
               <Item to="/chat" icon={ChatTeardropDots} testId="nav-chat" onNavigate={handleNavigate}>WhatsApp</Item>
               <Item to="/leads" icon={Kanban} testId="nav-leads" onNavigate={handleNavigate}>Leads</Item>
+              {company === "fragvansh" && (
+                <>
+                  <Item to="/calling-data" end icon={Target} testId="nav-calling-data" onNavigate={handleNavigate}>Calling Data</Item>
+                  <Item to="/calling-data/chat" icon={WhatsappLogo} testId="nav-calling-data-chat" onNavigate={handleNavigate}>Calling Data WhatsApp</Item>
+                </>
+              )}
               {(isAdmin || user?.international_team) && (
                 <>
                   <Item to="/international" end icon={Globe} testId="nav-international" onNavigate={handleNavigate}>International</Item>
