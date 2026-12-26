@@ -392,6 +392,11 @@ async def wa_send_template(to_phone: str, template_name: str, lang_code: Optiona
         })
     if components:
         template_block["components"] = components
+    _cc = _campaign_components(template_name)
+    if _cc:
+        # product-range carousels: every card needs its picture and its button payload on each send
+        template_block["components"] = _cc
+        template_block["language"] = {"code": "en"}
     payload = {
         "messaging_product": "whatsapp",
         "recipient_type": "individual",
@@ -10696,29 +10701,50 @@ _CAMP_QTY = {"under_50": "under 50 kg", "50_200": "50 to 200 kg", "200_1000": "2
              "carrier": "castor / almond / coconut etc.", "menthol": "menthol / camphor", "other": "Other",
              "g22": "22% grade", "g32": "32% grade", "g42": "42% grade", "not_sure": "grade not sure",
              "chemicals": "other cleaning chemicals", "perfume": "phenyl / cleaner perfumes"}
+_CAMP_MAKE = {"hair_oil": "Hair oil", "massage_oil": "Massage / spa oil", "nabhi_oil": "Nabhi oil", "cosmetics": "Cosmetics / soap",
+              "ayurvedic": "Ayurvedic medicines / taila", "agarbatti": "Agarbatti / dhoop", "traders": "Trading / repacking",
+              "phenyl": "Phenyl", "floor_cleaner": "Floor cleaner", "paint_putty": "Paint / putty", "detergent": "Soap / detergent",
+              "home_care": "Toilet cleaner / disinfectant", "personal_care": "Shampoo / handwash / personal care", "other": "Other"}
 CAMPAIGNS: Dict[str, Dict[str, Any]] = {
     "sesame": {
-        "company": "citspray", "product": "Sesame oil", "template": "sesame_segments_carousel", "lang": "en",
-        "img": "https://crm.mangalamagro.in/api/uploads/campaign/sesame_{}.jpg",
-        "segments": {"hair_oil": "Hair oil maker", "massage_oil": "Massage / spa oil maker", "nabhi_oil": "Nabhi oil brand",
+        "company": "citspray", "product": "CitSpray oils", "template": "citspray_range_carousel", "lang": "en",
+        "img": "https://crm.mangalamagro.in/api/uploads/campaign/citspray_{}.jpg",
+        "cards": ["sesame", "essential", "fragrance", "carrier", "hydrosol", "aroma"],
+        "segments": {"sesame": "Sesame oil", "essential": "Essential oils", "fragrance": "Fragrances", "carrier": "Carrier oils",
+                     "hydrosol": "Hydrosols", "aroma": "Menthol / camphor",
+                     # first version of the carousel (26 Dec 2026): cards were lines of business
+                     "hair_oil": "Hair oil maker", "massage_oil": "Massage / spa oil maker", "nabhi_oil": "Nabhi oil brand",
                      "cosmetics": "Cosmetics / soap maker", "ayurvedic": "Ayurvedic taila maker", "traders": "Trader / repacker"},
-        "preview": "[carousel] Bulk sesame oil - best rate and best quality. Select what you make: hair oil / massage oil / "
-                   "nabhi oil / cosmetics / Ayurvedic taila / trading (button: Get best rate)",
+        "preview": "[carousel] CitSpray range - best rate and best quality: sesame oil / essential oils / fragrances / carrier oils / "
+                   "hydrosols / menthol and camphor (buttons: Get best rate, View catalogue)",
         "catalogue_url": "https://crm.mangalamagro.in/api/media/4f8302c1279149f7b90ab19beee6cf56.pdf", "catalogue_name": "CitSpray_Catalogue.pdf",
         "catalogue_caption": "Our full range: carrier oils, essential oils and fragrances. Tell us what else you use and we will quote that too.",
     },
     "pine": {
-        "company": "fragvansh", "product": "Pine oil", "template": "pine_segments_carousel", "lang": "en",
-        "img": "https://crm.mangalamagro.in/api/uploads/campaign/pine_{}.jpg",
-        "segments": {"phenyl": "Phenyl maker", "floor_cleaner": "Floor cleaner maker", "paint_putty": "Paint / putty maker",
+        "company": "fragvansh", "product": "FragVansh chemicals", "template": "fragvansh_range_carousel", "lang": "en",
+        "img": "https://crm.mangalamagro.in/api/uploads/campaign/fragvansh_{}.jpg",
+        "cards": ["pine", "labsa", "sles", "glycols", "emulsifiers", "bulk"],
+        "segments": {"pine": "Pine oil", "labsa": "LABSA", "sles": "SLES", "glycols": "Glycerin / PG / DPG",
+                     "emulsifiers": "Emulsifiers", "bulk": "Other chemicals",
+                     "phenyl": "Phenyl maker", "floor_cleaner": "Floor cleaner maker", "paint_putty": "Paint / putty maker",
                      "detergent": "Soap / detergent unit", "home_care": "Home care brand", "traders": "Trader / repacker"},
-        "preview": "[carousel] Bulk pine oil - best rate and best quality. Select what you make: phenyl / floor cleaner / "
-                   "paint and putty / soap and detergent / home care / trading (button: Get best rate)",
+        "preview": "[carousel] FragVansh range - best rate and best quality: pine oil / LABSA / SLES / glycerin, PG, DPG / "
+                   "emulsifiers / other chemicals (buttons: Get best rate, View catalogue)",
         "catalogue_url": "https://crm.mangalamagro.in/api/uploads/campaign/FragVansh-Catalogue.pdf", "catalogue_name": "FragVansh_Catalogue.pdf",
         "catalogue_caption": "Our full range. Tell us what else you use and we will quote that too.",
     },
 }
 SESAME_SEGMENTS = CAMPAIGNS["sesame"]["segments"]   # kept for older references
+
+
+def _campaign_components(template_name: str) -> Optional[List[Dict[str, Any]]]:
+    for key, c in CAMPAIGNS.items():
+        if template_name == c["template"]:
+            return [{"type": "carousel", "cards": [{"card_index": i, "components": [
+                {"type": "header", "parameters": [{"type": "image", "image": {"link": c["img"].format(k)}}]},
+                {"type": "button", "sub_type": "quick_reply", "index": "0",
+                 "parameters": [{"type": "payload", "payload": key.upper() + ":" + k}]}]} for i, k in enumerate(c["cards"])]}]
+    return None
 
 
 def _camp_of_payload(payload: str) -> Optional[tuple]:
@@ -10736,12 +10762,8 @@ async def send_campaign_carousel(key: str, lead: dict, user_id: Optional[str] = 
     """The six-card carousel template. Each card's button carries its segment."""
     c = CAMPAIGNS[key]
     to_phone = lead.get("active_wa_phone") or lead.get("phone")
-    cards = [{"card_index": i, "components": [
-        {"type": "header", "parameters": [{"type": "image", "image": {"link": c["img"].format(k)}}]},
-        {"type": "button", "sub_type": "quick_reply", "index": "0", "parameters": [{"type": "payload", "payload": key.upper() + ":" + k}]}]}
-        for i, k in enumerate(c["segments"])]
     api_result = await _wa_send_typed(to_phone, {"type": "template", "template": {
-        "name": c["template"], "language": {"code": c["lang"]}, "components": [{"type": "carousel", "cards": cards}]}},
+        "name": c["template"], "language": {"code": c["lang"]}, "components": _campaign_components(c["template"])}},
         company=lead.get("company"))
     await _record_sent_message(lead["id"], user_id, to_phone, c["preview"], api_result,
                                {"msg_type": "template", "template_name": c["template"], "auto": key + "_campaign"},
@@ -10762,16 +10784,16 @@ async def _handle_campaign_tap(lead: dict, m: dict, from_phone: Optional[str] = 
     first = await db.leads.find_one_and_update(
         {"id": lead["id"], key + "_tap_at": {"$exists": False}},
         {"$set": {key + "_tap_at": iso(now_utc()), key + "_segment": seg, "starred": True},
-         "$addToSet": {"tags": {"$each": _normalize_tags([c["product"].lower() + " - wants rate", label])}}})
+         "$addToSet": {"tags": {"$each": _normalize_tags(["wants rate", "wants: " + label])}}})
     if not first:
         await db.leads.update_one({"id": lead["id"]}, {"$set": {key + "_segment": seg},
-                                                       "$addToSet": {"tags": {"$each": _normalize_tags([label])}}})
+                                                       "$addToSet": {"tags": {"$each": _normalize_tags(["wants: " + label])}}})
         return
     to_phone = _camp_to(lead, from_phone)
     cfg = await db.system_settings.find_one({"key": key + "_campaign"}, {"_id": 0}) or {}
     if cfg.get("flow_id"):
-        body = ("Thank you. To quote our best rate for you, tell us your monthly quantity. It takes 20 seconds.\n\n"
-                "Or just reply here with your requirement and our team will call you.")
+        body = (f"Thank you for your interest in {label}. To quote our best rate for you, tell us what you need and your monthly "
+                "quantity. It takes 20 seconds.\n\nOr just reply here with your requirement and our team will call you.")
         res = await wa_send_interactive(to_phone, {"type": "flow", "body": {"text": body}, "action": {"name": "flow", "parameters": {
             "flow_message_version": "3", "flow_token": key + ":" + lead["id"], "flow_id": cfg["flow_id"],
             "flow_cta": "Get best rate", "flow_action": "navigate", "flow_action_payload": {"screen": "RATE"}}}},
@@ -10805,13 +10827,15 @@ def _camp_form_parse(ia: dict) -> Optional[dict]:
     def lst(v):
         return [_CAMP_QTY.get(str(x), str(x)) for x in (v if isinstance(v, list) else ([v] if v else []))]
     mk = str(d.get("make") or "")
-    return {"key": key, "product": c["product"], "make": c["segments"].get(mk, _CAMP_QTY.get(mk, mk)),
+    need = [c["segments"].get(str(x), _CAMP_QTY.get(str(x), str(x))) for x in (d.get("need") if isinstance(d.get("need"), list) else ([d.get("need")] if d.get("need") else []))]
+    return {"key": key, "product": c["product"], "need": need, "make": _CAMP_MAKE.get(mk, c["segments"].get(mk, mk)),
             "qty": _CAMP_QTY.get(str(d.get("qty") or ""), str(d.get("qty") or "")),
             "grade": lst(d.get("grade")), "other": lst(d.get("other")), "city": str(d.get("city") or "").strip()[:80]}
 
 
 def _camp_form_text(f: dict) -> str:
-    return (f"[form filled] Makes: {f['make']} | {f['product']} per month: {f['qty']}"
+    return (f"[form filled] " + (f"Needs: {', '.join(f.get('need') or [])} | " if f.get("need") else "")
+            + f"Makes: {f['make']} | Quantity per month: {f['qty']}"
             + (f" | Grade: {', '.join(f['grade'])}" if f["grade"] else "")
             + (f" | Also buys: {', '.join(f['other'])}" if f["other"] else "") + (f" | City: {f['city']}" if f["city"] else ""))
 
