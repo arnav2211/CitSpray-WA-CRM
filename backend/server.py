@@ -9293,7 +9293,11 @@ async def ingest_gmaps(body: GmapsIngestInput, request: Request):
 
 
 class CallingDataImportInput(BaseModel):
-    assigned_to: str
+    assigned_to: Optional[str] = None
+    assignees: Optional[List[str]] = None   # several people: rows are dealt out in turn (equal share)
+    section: bool = True                    # False = plain leads on the normal pages (Lead Finder batches)
+    source: Optional[str] = None
+    tags: Optional[List[str]] = None        # extra tags for the whole batch, e.g. the job name
     rows: List[Dict[str, Any]]
 
 
@@ -9308,10 +9312,14 @@ async def calling_data_import(body: CallingDataImportInput, user: dict = Depends
     A phone already in the company's book is not duplicated: that lead is moved into the
     section (keeps its chats, calls and notes). No welcome message is sent on load."""
     company = _resolve_company(user, x_company)
-    who = await db.users.find_one({"id": body.assigned_to, "active": True}, {"_id": 0, "id": 1})
-    if not who:
+    ids = [i for i in (body.assignees or ([body.assigned_to] if body.assigned_to else [])) if i]
+    people = [u["id"] async for u in db.users.find({"id": {"$in": ids}, "active": True}, {"_id": 0, "id": 1})]
+    people = [i for i in ids if i in people]
+    if not people or len(people) != len(ids):
         raise HTTPException(status_code=400, detail="assigned_to user not found")
+    src_name = (body.source or "").strip() or ("Calling Data" if body.section else "Lead Finder")
     base = now_utc()
+    n_new = 0
     created = moved = skipped = 0
     for i, r in enumerate(body.rows[:2000]):
         phones = []
@@ -9324,17 +9332,23 @@ async def calling_data_import(body: CallingDataImportInput, user: dict = Depends
             skipped += 1
             continue
         pr = str(r.get("priority") or "")[:1].upper()
-        tags = _normalize_tags([t for t in (_CD_PRIORITY_TAG.get(pr), r.get("segment")) if t])
+        tags = _normalize_tags([t for t in (_CD_PRIORITY_TAG.get(pr), r.get("segment"), *(body.tags or [])) if t])
         sort_at = iso(base - timedelta(seconds=i))
         # priority first; inside a priority, earlier batches and earlier rows first
         rank = {"A": 1, "B": 2, "C": 3}.get(pr, 4) * 10 ** 13 + int(base.timestamp()) * 1000 + min(i, 999)
-        sd = {k: str(r.get(k))[:1000] for k in ("evidence", "pitch", "maps", "website", "crm_note", "list", "km") if r.get(k) not in (None, "")}
+        sd = {k: str(r.get(k))[:1000] for k in ("evidence", "pitch", "maps", "website", "crm_note", "list", "km", "priority",
+                                                "phone_from", "phone_type", "source_link", "buyer_type") if r.get(k) not in (None, "")}
         req = " | ".join(x for x in (str(r.get("pitch") or "").strip(), str(r.get("evidence") or "").strip()) if x)[:1500]
         existing = None
         for p in phones:
             existing = await _find_lead_by_phone(p, company=company)
             if existing:
                 break
+        if existing and not body.section:
+            # plain-leads batch: an existing lead only gets the tags; owner, status and notes stay
+            await db.leads.update_one({"id": existing["id"]}, {"$addToSet": {"tags": {"$each": tags}}})
+            moved += 1
+            continue
         if existing:
             sets = {"calling_data": True, "cd_priority": pr or None, "cd_rank": rank, "sort_at": sort_at, "source_data.calling_data": sd}
             if str(existing.get("customer_name") or "").startswith("New Call Lead") or existing.get("source") == "Auto-Created":
@@ -9352,11 +9366,13 @@ async def calling_data_import(body: CallingDataImportInput, user: dict = Depends
         data = {
             "company": company, "customer_name": name[:200], "phone": phones[0], "phones": phones[1:],
             "requirement": req or "Calling data", "area": str(r.get("address") or r.get("area") or "").strip() or None,
-            "city": str(r.get("area") or "").strip() or None, "state": str(r.get("state") or "Chhattisgarh"),
-            "source": "Calling Data", "tags": tags, "source_data": {"calling_data": sd, "maps_url": r.get("maps"), "website": r.get("website")},
-            "dedup_hash": _lead_dedup_hash(name, None, phones[0]), "assigned_to": who["id"],
-            "calling_data": True, "cd_priority": pr, "_suppress_auto_welcome": True,
+            "city": str(r.get("city") or r.get("area") or "").strip() or None, "state": str(r.get("state") or "Chhattisgarh"),
+            "email": (str(r.get("email") or "").strip() or None),
+            "source": src_name, "tags": tags, "source_data": {"calling_data": sd, "maps_url": r.get("maps"), "website": r.get("website")},
+            "dedup_hash": _lead_dedup_hash(name, None, phones[0]), "assigned_to": people[n_new % len(people)],
+            "calling_data": bool(body.section), "cd_priority": pr, "_suppress_auto_welcome": True,
         }
+        n_new += 1
         try:
             lead = await _create_lead_internal(data, by_user_id=user["id"])
         except Exception as e:
