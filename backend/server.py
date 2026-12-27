@@ -4301,6 +4301,19 @@ async def sync_call_batch(body: CallSyncBatchInput, user: dict = Depends(get_cur
     matched_count = 0
     reassigned_count = 0
 
+    # The phone's "call is over" report can get lost (no network at hang-up, app killed), which
+    # left "On a phone call with ..." showing on the PC for hours (27 Dec 2026). A call only
+    # reaches the phone's call log once it is over, so a log entry from the live call's start
+    # onwards closes it. One indexed lookup per batch.
+    try:
+        _live = await db.live_phone_calls.find_one({"user_id": user["id"], "state": {"$ne": "ended"}}, {"_id": 0, "id": 1, "started_at": 1})
+        _ls = _parse_call_dt(_live.get("started_at")) if _live else None
+        if _ls and any((_parse_call_dt(r.timestamp) or _ls - timedelta(days=1)) >= _ls - timedelta(seconds=20) for r in body.logs):
+            _t = iso(now_utc())
+            await db.live_phone_calls.update_one({"id": _live["id"]}, {"$set": {"state": "ended", "ended_at": _t, "updated_at": _t, "ended_by": "call_log"}})
+    except Exception as e:
+        logger.warning(f"live call close on sync failed: {e}")
+
     # A phone whose request times out (okhttp gives up after 10 s) never moves its
     # watermark and re-sends the SAME history every retry, while the server kept
     # working through every abandoned copy (2026-12-24: load 42). Each report that
@@ -19641,8 +19654,11 @@ async def my_active_wa_call(user: dict = Depends(get_current_user)):
                                     "ended_at": {"$exists": False}, "created_at": {"$gte": since}}, {"_id": 0}, sort=[("created_at", -1)])
     if not c:
         p = await db.live_phone_calls.find_one({"user_id": user["id"], "state": {"$in": ["ringing", "offhook"]},
-                                                "updated_at": {"$gte": iso(now_utc() - timedelta(hours=3))}},
+                                                "updated_at": {"$gte": iso(now_utc() - timedelta(minutes=90))}},
                                                {"_id": 0}, sort=[("started_at", -1)])
+        # a phone never rings for minutes: a "ringing" row that old is a lost hang-up report
+        if p and p.get("state") == "ringing" and (p.get("updated_at") or "") < iso(now_utc() - timedelta(minutes=3)):
+            p = None
         if not p:
             return {"call": None}
         return {"call": {"id": p["id"], "kind": "phone", "name": p.get("name"), "from": p.get("phone"),
