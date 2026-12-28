@@ -62,7 +62,7 @@ function WhatsAppDraft({ text, leadId }) {
 
 /* Admins: listen to the call. Customer-call recordings are kept on the server for 7 days
    (team calls never), then deleted. Loaded only when Play is pressed. */
-function CallRecordingPlayer({ rid, until }) {
+export function CallRecordingPlayer({ rid, until }) {
   const [url, setUrl] = useState(null);
   const [loading, setLoading] = useState(false);
   const [gone, setGone] = useState(false);
@@ -122,6 +122,11 @@ export default function CallAiSummary({ ai, compact = false, leadId = null }) {
           </span>
         )}
       </div>
+      {ai.partial_recording && (
+        <div className="mt-1 text-[11px] font-semibold text-[#B85F00]" data-testid="call-ai-partial">
+          Only {ai.partial_recording.audio_seconds}s of this {ai.partial_recording.call_seconds}s call was recorded by the phone — the summary covers that part only.
+        </div>
+      )}
       <div className="text-gray-800 mt-1 leading-relaxed whitespace-pre-wrap">{ai.summary}</div>
       {user?.role === "admin" && ai.recording_id && <CallRecordingPlayer rid={ai.recording_id} until={ai.audio_until} />}
       {ai.followup_due_at && (

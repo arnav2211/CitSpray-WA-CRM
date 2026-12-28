@@ -18,7 +18,7 @@ import { fmtIST, fmtISTTime, fmtSmartShort, fmtSmartLong, fmtTime12, fmtDaySepar
 import { StatusBadge, SourceBadge } from "@/components/Badges";
 import OMSDataSection from "@/components/OMSDataSection";
 import LeadReference from "@/components/LeadReference";
-import CallAiSummary from "@/components/CallAiSummary";
+import CallAiSummary, { CallRecordingPlayer } from "@/components/CallAiSummary";
 import TagsEditor from "@/components/TagsEditor";
 import DocPicker from "@/components/DocPicker";
 import { WaHeader, WaFooter, WaButtons } from "@/components/WaParts";
@@ -2983,6 +2983,7 @@ function InfoRow({ label, children }) {
 // to the customer): who called, how long, and the AI summary of what was said.
 function CallTimelineItem({ c, leadId }) {
   const [open, setOpen] = useState(false);
+  const { user } = useAuth();
   const answered = (c.duration_seconds || 0) > 0;
   const incoming = c.direction === "incoming";
   const d = Math.round(c.duration_seconds || 0);
@@ -3023,7 +3024,13 @@ function CallTimelineItem({ c, leadId }) {
             </button>
           </>
         ) : (
-          <div className="text-[11px] text-gray-400 mt-1">No AI summary (no recording from this phone)</div>
+          <div className="text-[11px] text-gray-400 mt-1" data-testid="call-no-summary">
+            {c.rec_state?.status === "failed" ? `No AI summary — ${c.rec_state.note || "the AI could not summarise this call"}`
+              : c.rec_state?.status === "processing" ? "Recording received — the AI summary is being prepared…"
+              : (Date.now() - new Date(c.at).getTime() < 45 * 60 * 1000) ? "AI summary not ready yet — the recording reaches the CRM a few minutes after the call"
+              : "No AI summary — the phone did not send a usable recording for this call"}
+            {user?.role === "admin" && c.rec_state?.recording_id && <CallRecordingPlayer rid={c.rec_state.recording_id} until={c.rec_state.audio_until} />}
+          </div>
         )}
       </div>
     </div>

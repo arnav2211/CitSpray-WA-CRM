@@ -17401,6 +17401,7 @@ async def _process_one_call_recording() -> bool:
             await _reject(f"same audio file as recording {twin['id'][:8]} (the phone attached one file to two calls)")
             return True
     talk = int(doc.get("duration_seconds") or 0)
+    partial = None
     if not is_internal and not _rec_len_ok(doc.get("audio_seconds"), talk):
         real = await _rec_find_real_call(doc, float(doc["audio_seconds"]))
         if real:
@@ -17411,10 +17412,16 @@ async def _process_one_call_recording() -> bool:
             logger.info(f"call-ai: {rid[:8]} audio {doc['audio_seconds']}s doesn't fit call {doc.get('phone')} ({talk}s) "
                         f"-> moved to call {moved['phone']} ({moved['duration_seconds']}s)")
             doc.update(moved)
-        elif age_min < 30:
+        elif age_min < (10 if float(doc["audio_seconds"]) < talk else 30):
             # the call it really belongs to may not have synced yet
             await db.call_recordings.update_one({"id": rid}, {"$set": {"status": "pending", "next_try_at": iso(now + timedelta(minutes=3))}})
             return True
+        elif float(doc["audio_seconds"]) < talk:
+            # Shorter than the call and no other call it fits: the phone's recorder saved only part of
+            # the call (Ankita's phone, Dec 2026: 28 s of a 143 s call). Throwing it away left the call
+            # with nothing - summarise what there is, say it is partial, keep the audio to listen to.
+            partial = {"audio_seconds": int(float(doc["audio_seconds"])), "call_seconds": talk}
+            logger.info(f"call-ai: {rid[:8]} is a partial recording ({partial['audio_seconds']}s of {talk}s) - summarising it anyway")
         else:
             await _reject(f"audio is {doc['audio_seconds']}s but the call was {talk}s - not this call's recording")
             return True
@@ -17436,6 +17443,8 @@ async def _process_one_call_recording() -> bool:
             lead = await db.leads.find_one({"id": call["lead_id"]}, {"_id": 0, "id": 1, "customer_name": 1, "requirement": 1})
         if not lead and not is_pns:
             lead = await _find_lead_by_phone(doc["phone"], company=doc.get("company"))
+    if call and not call.get("ai_summary") and (call.get("rec_state") or {}).get("status") != "processing":
+        await db.call_logs.update_one({"id": call["id"]}, {"$set": {"rec_state": {"status": "processing", "at": iso(now)}}})
     # Compress: mono 16 kHz Opus ~130 KB/min (a 10-min call is ~1.3 MB to Gemini)
     ogg = CALL_REC_DIR / f"{rid}.ogg"
     try:
@@ -17486,16 +17495,34 @@ async def _process_one_call_recording() -> bool:
         if not ai["summary"]:
             raise ValueError("empty summary")
     except Exception as e:
+        detail = getattr(e, "detail", None) or str(e)
+        account = re.search(r"credits are depleted|prepayment|billing|quota|resource_exhausted|api key|permission_denied|\b429\b", str(detail), re.I)
+        giving_up = (int(doc.get("attempts") or 0) + 1 >= 10 or age_min > 48 * 60) and not (account and age_min <= 7 * 24 * 60)
+        if giving_up and call and not is_internal:
+            # no summary will come - at least keep the recording on the call so it can be heard
+            try:
+                until = iso(now_utc() + timedelta(days=CALL_REC_KEEP_DAYS))
+                shutil.move(str(ogg), str(CALL_REC_KEEP_DIR / f"{rid}.ogg"))
+                await db.call_logs.update_one({"id": call["id"]}, {"$set": {"rec_state": {
+                    "status": "failed", "recording_id": rid, "audio_until": until,
+                    "note": "The AI could not summarise this call"}}})
+                await _retry(f"gemini: {detail}", 5)
+                await db.call_recordings.update_one({"id": rid}, {"$set": {
+                    "audio_file": f"{rid}.ogg", "audio_until": until, "call_log_id": call["id"]}})
+                return True
+            except Exception as e2:
+                logger.warning(f"call-ai: could not keep failed recording {rid[:8]}: {e2}")
         try:
             ogg.unlink(missing_ok=True)
         except Exception:
             pass
-        detail = getattr(e, "detail", None) or str(e)
         # all keys out of quota / model busy -> try again later; the recording waits
         await _retry(f"gemini: {detail}", 20 if "quota" in str(detail).lower() else 5)
         return True
     ai["at"] = iso(now_utc())
     ai["recording_seconds"] = int(doc.get("duration_seconds") or 0)
+    if partial:
+        ai["partial_recording"] = partial
     kept = None
     if not is_internal:
         # keep the small compressed copy for CALL_REC_KEEP_DAYS so admins can listen (Play on the call)
@@ -17543,7 +17570,7 @@ async def _process_one_call_recording() -> bool:
     if is_internal:
         pass
     elif call:
-        await db.call_logs.update_one({"id": call["id"]}, {"$set": {"ai_summary": ai}})
+        await db.call_logs.update_one({"id": call["id"]}, {"$set": {"ai_summary": ai}, "$unset": {"rec_state": ""}})
     elif lead:
         # call never synced: keep the summary on the lead as a note instead
         await db.leads.update_one({"id": lead["id"]}, {"$push": {"notes": {
