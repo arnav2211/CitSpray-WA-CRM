@@ -17216,8 +17216,14 @@ def _call_ai_parse(text: str) -> dict:
     try:
         data = json.loads(raw)
     except Exception:
-        m = re.search(r"\{.*\}", raw, re.S)
-        data = json.loads(m.group(0)) if m else {}
+        # Gemini sometimes adds text or a second object after the JSON ("Extra data") - take the
+        # first complete object instead of failing and re-running the whole recording.
+        i = raw.find("{")
+        try:
+            data = json.JSONDecoder().raw_decode(raw[i:])[0] if i >= 0 else {}
+        except Exception:
+            m = re.search(r"\{.*\}", raw, re.S)
+            data = json.loads(m.group(0)) if m else {}
     if isinstance(data, list):
         data = data[0] if data and isinstance(data[0], dict) else {}
     out = {
