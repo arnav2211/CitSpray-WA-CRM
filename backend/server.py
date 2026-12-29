@@ -2989,6 +2989,9 @@ def _cdata_clause(cdata: Optional[str]) -> Optional[Dict[str, Any]]:
         return {"calling_data": True, "cd_hold": {"$ne": True}}
     if t == "exclude":
         return {"calling_data": {"$ne": True}}
+    if t == "include":
+        # main WhatsApp inbox: Calling Data chats show there too, except parked rows
+        return {"cd_hold": {"$ne": True}}
     return None
 
 

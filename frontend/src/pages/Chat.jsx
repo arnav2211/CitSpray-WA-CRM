@@ -112,7 +112,7 @@ export default function Chat({ international = false, callingData = false }) {
   const [chatSources, setChatSources] = useState([]);
   useEffect(() => {
     if (international) return;
-    api.get("/inbox/sources", { params: { intl: "exclude", cdata: callingData ? "only" : "exclude" } }).then(({ data }) => setChatSources(data || [])).catch(() => {});
+    api.get("/inbox/sources", { params: { intl: "exclude", cdata: callingData ? "only" : "include" } }).then(({ data }) => setChatSources(data || [])).catch(() => {});
   }, [international, callingData]);
   const [filterStatus, setFilterStatus] = useState("");
   const [filterAssignee, setFilterAssignee] = useState(params.get("agent") || "");
@@ -196,7 +196,7 @@ export default function Chat({ international = false, callingData = false }) {
           starred: filterStarred ? true : undefined,
           ...chatSourceParams(filterSource),
           intl: international ? "all" : "exclude",
-          cdata: callingData ? "only" : (international ? undefined : "exclude"),
+          cdata: callingData ? "only" : (international ? undefined : "include"),
           include_all: (international || callingData) ? true : undefined,
           limit: PAGE_SIZE,
           offset: nextOffset,
@@ -245,7 +245,7 @@ export default function Chat({ international = false, callingData = false }) {
           starred: filterStarred ? true : undefined,
           ...chatSourceParams(filterSource),
           intl: international ? "all" : "exclude",
-          cdata: callingData ? "only" : (international ? undefined : "exclude"),
+          cdata: callingData ? "only" : (international ? undefined : "include"),
           include_all: (international || callingData) ? true : undefined,
           limit: PAGE_SIZE,
           offset: 0,
@@ -393,11 +393,7 @@ export default function Chat({ international = false, callingData = false }) {
     if (international || !activeConv?.international) return;
     navTo(`/international/chat?${params.toString()}`, { replace: true });
   }, [international, activeConv?.international]); // eslint-disable-line react-hooks/exhaustive-deps
-  // Same for a Calling Data lead opened in the main inbox.
-  useEffect(() => {
-    if (callingData || international || !activeConv?.calling_data) return;
-    navTo(`/calling-data/chat?${params.toString()}`, { replace: true });
-  }, [callingData, international, activeConv?.calling_data]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Calling Data chats also show in the main inbox (owner asked: one place for all WhatsApp).
 
   // Team list for the admin "assign to" choice in the International add-lead form
   const [intlMembers, setIntlMembers] = useState([]);
