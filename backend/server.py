@@ -3351,12 +3351,14 @@ async def list_leads(
             {"$and": [{"$ne": [{"$ifNull": ["$cd_pin_at", None]}, None]},
                       {"$lt": [{"$ifNull": ["$last_call_at", ""]}, "$cd_pin_at"]}]}, -1,
             {"$cond": [{"$ifNull": ["$last_call_at", False]}, 1, 0]}]}}},
-        {"$sort": {"_src_tier": 1, "cd_rank": 1, "created_at": -1}},
+        # inside the pinned block, cd_pin_rank orders the groups (never called, then no answer)
+        {"$addFields": {"_pin_rank": {"$cond": [{"$eq": ["$_src_tier", -1]}, {"$ifNull": ["$cd_pin_rank", 0]}, 0]}}},
+        {"$sort": {"_src_tier": 1, "_pin_rank": 1, "cd_rank": 1, "created_at": -1}},
     ]
     pipeline += [
         {"$skip": safe_offset},
         {"$limit": safe_limit},
-        {"$project": {"_id": 0, "raw_email_html": 0, "raw_email_text": 0, "_src_tier": 0}},
+        {"$project": {"_id": 0, "raw_email_html": 0, "raw_email_text": 0, "_src_tier": 0, "_pin_rank": 0}},
     ]
     items = await db.leads.aggregate(pipeline).to_list(safe_limit)
     # Enrich each lead with its earliest OPEN follow-up (pending, not snoozed) so
