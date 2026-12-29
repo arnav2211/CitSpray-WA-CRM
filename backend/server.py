@@ -2985,7 +2985,8 @@ def _cdata_clause(cdata: Optional[str]) -> Optional[Dict[str, Any]]:
     """Calling Data section: "only" = its own pages, "exclude" = the main Leads / WhatsApp pages."""
     t = (cdata or "").strip().lower()
     if t == "only":
-        return {"calling_data": True}
+        # cd_hold: parked rows — still Calling Data (so they stay off the main pages) but not shown for now
+        return {"calling_data": True, "cd_hold": {"$ne": True}}
     if t == "exclude":
         return {"calling_data": {"$ne": True}}
     return None
@@ -3345,7 +3346,11 @@ async def list_leads(
         {"$match": query},
         # Calling Data: companies not called yet come first, then by priority (A, B, C)
         # in the order they were loaded.
-        {"$addFields": {"_src_tier": {"$cond": [{"$ifNull": ["$last_call_at", False]}, 1, 0]}}},
+        # cd_pin_at: rows pinned to the very top until they are called after the pin.
+        {"$addFields": {"_src_tier": {"$cond": [
+            {"$and": [{"$ne": [{"$ifNull": ["$cd_pin_at", None]}, None]},
+                      {"$lt": [{"$ifNull": ["$last_call_at", ""]}, "$cd_pin_at"]}]}, -1,
+            {"$cond": [{"$ifNull": ["$last_call_at", False]}, 1, 0]}]}}},
         {"$sort": {"_src_tier": 1, "cd_rank": 1, "created_at": -1}},
     ]
     pipeline += [
