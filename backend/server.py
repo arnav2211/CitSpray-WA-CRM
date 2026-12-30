@@ -4756,7 +4756,8 @@ async def winback_allocate(exec_id: Optional[str] = None) -> Dict[str, int]:
     cut = (today - timedelta(days=30 * int(cfg.get("min_months") or 6))).strftime("%Y-%m-%d")
     recent_touch = iso(now_utc() - timedelta(days=30))
     q_users: Dict[str, Any] = {"role": "executive", "active": True, "username": {"$ne": "test_user"},
-                               "no_auto_leads": {"$ne": True}, **company_filter(WINBACK_COMPANY)}
+                               # no_auto_leads only stops FRESH leads; win-back customers are the exec's own old buyers
+                               "training": {"$ne": True}, **company_filter(WINBACK_COMPANY)}
     if exec_id:
         q_users["id"] = exec_id
     for e in await db.users.find(q_users, {"_id": 0, "id": 1}).to_list(100):
