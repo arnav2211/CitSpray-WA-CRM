@@ -30,6 +30,9 @@ function daysBetween(a, b) {
 function MyLeaves() {
   const [leaves, setLeaves] = useState([]);
   const [form, setForm] = useState({ start_date: "", end_date: "", reason: "" });
+  const [mode, setMode] = useState("one");     // one | range | many
+  const [dates, setDates] = useState([]);      // mode "many": separate days
+  const [pick, setPick] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [loading, setLoading] = useState(true);
 
@@ -45,17 +48,33 @@ function MyLeaves() {
 
   const submit = async (e) => {
     e.preventDefault();
-    if (!form.start_date || !form.end_date) return;
+    if (problem) { toast.error(problem); return; }
+    const body = mode === "many" ? { dates, reason: form.reason }
+      : mode === "one" ? { start_date: form.start_date, end_date: form.start_date, reason: form.reason }
+      : form;
     setSubmitting(true);
     try {
-      await api.post("/leaves/apply", form);
+      await api.post("/leaves/apply", body);
       toast.success("Leave request sent to admin for approval");
-      setForm({ start_date: "", end_date: "", reason: "" });
+      setForm({ start_date: "", end_date: "", reason: "" }); setDates([]); setPick("");
       load();
     } catch (e) {
       toast.error(errMsg(e, "Could not apply for leave"));
     } finally { setSubmitting(false); }
   };
+
+  const problem =
+    mode === "many" ? (dates.length ? "" : "Add at least one date")
+    : !form.start_date ? (mode === "one" ? "Pick the date" : "Pick the From date")
+    : mode === "range" && !form.end_date ? "Pick the To date"
+    : mode === "range" && form.end_date < form.start_date ? "To date is before From date"
+    : form.reason.trim().length < 2 ? "Write the reason" : "";
+  const addDate = () => {
+    if (pick && !dates.includes(pick)) setDates([...dates, pick].sort());
+    setPick("");
+  };
+  const lbl = "block text-[10px] uppercase tracking-widest text-gray-500 font-bold mb-1";
+  const inp = "w-full border border-gray-300 px-2 py-2 text-sm bg-white";
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -64,28 +83,63 @@ function MyLeaves() {
           <CalendarBlank size={16} className="text-[#002FA7]" /> Apply for Leave
         </h3>
         <form onSubmit={submit} className="space-y-3">
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label className="block text-[10px] uppercase tracking-widest text-gray-500 font-bold mb-1">From</label>
-              <input type="date" required value={form.start_date}
-                onChange={(e) => setForm({ ...form, start_date: e.target.value })}
-                className="w-full border border-gray-300 px-2 py-2 text-sm bg-white" />
-            </div>
-            <div>
-              <label className="block text-[10px] uppercase tracking-widest text-gray-500 font-bold mb-1">To</label>
-              <input type="date" required value={form.end_date} min={form.start_date}
-                onChange={(e) => setForm({ ...form, end_date: e.target.value })}
-                className="w-full border border-gray-300 px-2 py-2 text-sm bg-white" />
-            </div>
+          <div className="grid grid-cols-3 border border-gray-300" data-testid="leave-mode">
+            {[["one", "One day"], ["range", "From – To"], ["many", "Pick dates"]].map(([m, label]) => (
+              <button key={m} type="button" data-testid={`leave-mode-${m}`} onClick={() => setMode(m)}
+                className={`text-[10px] uppercase tracking-widest font-bold py-2 ${mode === m ? "bg-[#002FA7] text-white" : "text-gray-600 hover:bg-gray-50"}`}>
+                {label}
+              </button>
+            ))}
           </div>
+          {mode === "one" && (
+            <div>
+              <label className={lbl}>Date</label>
+              <input type="date" value={form.start_date} data-testid="leave-one-date"
+                onChange={(e) => setForm({ ...form, start_date: e.target.value })} className={inp} />
+            </div>
+          )}
+          {mode === "range" && (
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className={lbl}>From</label>
+                <input type="date" value={form.start_date}
+                  onChange={(e) => setForm({ ...form, start_date: e.target.value })} className={inp} />
+              </div>
+              <div>
+                <label className={lbl}>To</label>
+                <input type="date" value={form.end_date} min={form.start_date}
+                  onChange={(e) => setForm({ ...form, end_date: e.target.value })} className={inp} />
+              </div>
+            </div>
+          )}
+          {mode === "many" && (
+            <div className="space-y-2">
+              <label className={lbl}>Pick a date, press Add. Repeat for each day.</label>
+              <div className="flex gap-2">
+                <input type="date" value={pick} data-testid="leave-many-input" onChange={(e) => setPick(e.target.value)} className={inp} />
+                <button type="button" onClick={addDate} disabled={!pick} data-testid="leave-many-add"
+                  className="px-3 border border-[#002FA7] text-[#002FA7] text-[10px] font-bold uppercase tracking-widest disabled:opacity-40">Add</button>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {dates.map((d) => (
+                  <span key={d} className="inline-flex items-center gap-1 border border-gray-300 bg-gray-50 px-2 py-0.5 text-xs font-mono">
+                    {d}
+                    <button type="button" onClick={() => setDates(dates.filter((x) => x !== d))} className="text-gray-400 hover:text-[#E60000]">×</button>
+                  </span>
+                ))}
+                {dates.length === 0 && <span className="text-[11px] text-gray-400">No dates added yet</span>}
+              </div>
+            </div>
+          )}
           <div>
             <label className="block text-[10px] uppercase tracking-widest text-gray-500 font-bold mb-1">Reason (required)</label>
-            <textarea required minLength={5} rows={3} value={form.reason}
-              placeholder="Give a proper reason for the leave…"
+            <textarea required rows={3} value={form.reason} data-testid="leave-reason"
+              placeholder="Why do you need leave?"
               onChange={(e) => setForm({ ...form, reason: e.target.value })}
               className="w-full border border-gray-300 px-2 py-2 text-sm bg-white resize-none" />
           </div>
-          <button type="submit" disabled={submitting}
+          {problem && <div className="text-[11px] text-amber-700" data-testid="leave-problem">{problem}</div>}
+          <button type="submit" disabled={submitting || !!problem} data-testid="leave-send"
             className="w-full bg-[#002FA7] hover:bg-[#002288] text-white text-[11px] font-bold uppercase tracking-widest py-2.5 flex items-center justify-center gap-2 disabled:opacity-60">
             <PaperPlaneRight size={14} /> {submitting ? "Sending…" : "Send Request"}
           </button>
@@ -110,7 +164,7 @@ function MyLeaves() {
               <div key={lv.id} className="px-5 py-3 flex items-start justify-between gap-4">
                 <div className="min-w-0">
                   <div className="font-mono text-sm font-bold text-gray-800">
-                    {lv.start_date} → {lv.end_date}
+                    {lv.start_date}{lv.end_date !== lv.start_date ? ` → ${lv.end_date}` : ""}
                     <span className="ml-2 text-[10px] text-gray-400 font-sans font-semibold uppercase">{daysBetween(lv.start_date, lv.end_date)} day(s)</span>
                   </div>
                   {lv.reason && <div className="text-xs text-gray-500 mt-0.5 whitespace-pre-wrap break-words">{lv.reason}</div>}
@@ -206,7 +260,7 @@ function AdminLeaves() {
             {users.map((u) => <option key={u.id} value={u.id}>{u.name} ({u.department || u.role})</option>)}
           </select>
           <input type="date" required value={addForm.start_date} onChange={(e) => setAddForm({ ...addForm, start_date: e.target.value })} className="border border-gray-300 px-2 py-1.5 text-xs bg-white" />
-          <input type="date" required value={addForm.end_date} min={addForm.start_date} onChange={(e) => setAddForm({ ...addForm, end_date: e.target.value })} className="border border-gray-300 px-2 py-1.5 text-xs bg-white" />
+          <input type="date" title="To (leave empty for one day)" value={addForm.end_date} min={addForm.start_date} onChange={(e) => setAddForm({ ...addForm, end_date: e.target.value })} className="border border-gray-300 px-2 py-1.5 text-xs bg-white" />
           <input type="text" placeholder="Reason" value={addForm.reason} onChange={(e) => setAddForm({ ...addForm, reason: e.target.value })} className="border border-gray-300 px-2 py-1.5 text-xs bg-white" />
           <button type="submit" className="bg-[#002FA7] hover:bg-[#002288] text-white text-[10px] font-bold uppercase tracking-widest py-1.5">Add</button>
         </form>

@@ -732,7 +732,7 @@ class BuyleadsRoutingInput(BaseModel):
 class LeaveCreate(BaseModel):
     user_id: str
     start_date: str                     # "YYYY-MM-DD"
-    end_date: str                       # "YYYY-MM-DD"
+    end_date: Optional[str] = ""        # "YYYY-MM-DD"; empty = one day
     reason: Optional[str] = ""
 
 class LeaveUpdate(BaseModel):
@@ -741,9 +741,10 @@ class LeaveUpdate(BaseModel):
     reason: Optional[str] = None
 
 class LeaveApplyInput(BaseModel):
-    start_date: str                     # "YYYY-MM-DD"
-    end_date: str                       # "YYYY-MM-DD"
-    reason: str                         # required — employees must give a proper reason
+    start_date: Optional[str] = ""      # "YYYY-MM-DD"
+    end_date: Optional[str] = ""        # "YYYY-MM-DD"; empty = same day as start
+    reason: str                         # required — employees must give a reason
+    dates: Optional[List[str]] = None   # separate (non-continuous) days instead of a range
 
 class LeaveDecisionInput(BaseModel):
     note: Optional[str] = ""
@@ -1412,6 +1413,7 @@ async def list_leaves(admin: dict = Depends(require_admin), user_id: Optional[st
 
 @api.post("/leaves")
 async def create_leave(body: LeaveCreate, admin: dict = Depends(require_admin)):
+    body.end_date = body.end_date or body.start_date
     if not _valid_date_str(body.start_date) or not _valid_date_str(body.end_date):
         raise HTTPException(status_code=400, detail="start_date/end_date must be YYYY-MM-DD")
     if body.start_date > body.end_date:
@@ -1438,50 +1440,79 @@ async def create_leave(body: LeaveCreate, admin: dict = Depends(require_admin)):
     return leave
 
 
+def _leave_ranges(start_date: str, end_date: str, dates: Optional[list]) -> list:
+    """[(start, end), ...] from a from/to range or a list of separate days
+    (consecutive days are joined into one range)."""
+    if dates:
+        days = sorted({(d or "").strip() for d in dates if (d or "").strip()})
+        if not days or not all(_valid_date_str(d) for d in days):
+            raise HTTPException(status_code=400, detail="Pick the dates")
+        if len(days) > 60:
+            raise HTTPException(status_code=400, detail="Too many dates")
+        out = []
+        for d in days:
+            if out and (datetime.strptime(d, "%Y-%m-%d") - datetime.strptime(out[-1][1], "%Y-%m-%d")).days == 1:
+                out[-1][1] = d
+            else:
+                out.append([d, d])
+        return [tuple(r) for r in out]
+    end_date = end_date or start_date
+    if not _valid_date_str(start_date) or not _valid_date_str(end_date):
+        raise HTTPException(status_code=400, detail="Pick the dates")
+    if start_date > end_date:
+        raise HTTPException(status_code=400, detail="From date cannot be after To date")
+    return [(start_date, end_date)]
+
+
 @api.post("/leaves/apply")
 async def apply_leave(body: LeaveApplyInput, user: dict = Depends(get_current_user)):
-    """Employee self-service leave application. Requires a proper reason.
+    """Employee self-service leave application. Requires a reason.
     Goes to the admin as 'pending'; approved leave costs 1 day's salary per day,
-    absence without approval costs 2 days per day."""
+    absence without approval costs 2 days per day. One day, a from/to range, or
+    separate days (one leave record per run of consecutive days)."""
     if user.get("role") == "admin":
         raise HTTPException(status_code=400, detail="Admins add leaves directly from the Payroll page")
-    if not _valid_date_str(body.start_date) or not _valid_date_str(body.end_date):
-        raise HTTPException(status_code=400, detail="start_date/end_date must be YYYY-MM-DD")
-    if body.start_date > body.end_date:
-        raise HTTPException(status_code=400, detail="start_date cannot be after end_date")
+    ranges = _leave_ranges(body.start_date, body.end_date, body.dates)
     reason = (body.reason or "").strip()
-    if len(reason) < 5:
-        raise HTTPException(status_code=400, detail="Please give a proper reason for the leave")
-    overlap = await db.leaves.find_one({
-        "user_id": user["id"],
-        "cancelled": {"$ne": True},
-        "status": {"$ne": "rejected"},
-        "start_date": {"$lte": body.end_date},
-        "end_date": {"$gte": body.start_date},
-    }, {"_id": 0, "id": 1})
-    if overlap:
-        raise HTTPException(status_code=409, detail="You already have a leave request overlapping these dates")
-    leave = {
-        "id": str(uuid.uuid4()),
-        "user_id": user["id"],
-        "start_date": body.start_date,
-        "end_date": body.end_date,
-        "reason": reason,
-        "status": "pending",
-        "cancelled": False,
-        "created_at": iso(now_utc()),
-        "created_by": user["id"],
-    }
-    await db.leaves.insert_one(leave.copy())
-    leave.pop("_id", None)
-    await log_activity(user["id"], "leave_applied", None, {"start_date": body.start_date, "end_date": body.end_date})
+    if len(reason) < 2:
+        raise HTTPException(status_code=400, detail="Please write the reason for the leave")
+    for a, b in ranges:
+        overlap = await db.leaves.find_one({
+            "user_id": user["id"],
+            "cancelled": {"$ne": True},
+            "status": {"$ne": "rejected"},
+            "start_date": {"$lte": b},
+            "end_date": {"$gte": a},
+        }, {"_id": 0, "id": 1})
+        if overlap:
+            raise HTTPException(status_code=409, detail=f"You already have a leave request on {a if a == b else a + ' to ' + b}")
+    leaves = []
+    for a, b in ranges:
+        leave = {
+            "id": str(uuid.uuid4()),
+            "user_id": user["id"],
+            "start_date": a,
+            "end_date": b,
+            "reason": reason,
+            "status": "pending",
+            "cancelled": False,
+            "created_at": iso(now_utc()),
+            "created_by": user["id"],
+        }
+        await db.leaves.insert_one(leave.copy())
+        leave.pop("_id", None)
+        await log_activity(user["id"], "leave_applied", None, {"start_date": a, "end_date": b})
+        leaves.append(leave)
+    when = ", ".join(a if a == b else f"{a} → {b}" for a, b in ranges)
     await create_system_alert(
         "leave_request",
         f"Leave request: {user['name']}",
-        f"{user['name']} applied for leave {body.start_date} → {body.end_date}. Reason: {reason}",
-        dedup_key=f"leave_request:{leave['id']}",
+        f"{user['name']} applied for leave {when}. Reason: {reason}",
+        dedup_key=f"leave_request:{leaves[0]['id']}",
     )
-    return leave
+    out = dict(leaves[0])
+    out["leaves"] = leaves
+    return out
 
 
 @api.get("/leaves/my")
